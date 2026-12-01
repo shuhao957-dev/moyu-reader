@@ -115,7 +115,8 @@ class BookReader:
         r'|序章|序言|楔子|引子|尾声|终章|后记'
         r'|番外.{0,12}'
         r'|卷[零〇一二三四五六七八九十百千0-9]{1,6}(?![章节卷回部集篇])'
-        r'|Chapter\s*\d+)'
+        r'|Chapter\s*\d+'
+        r'|#{1,6}\s+)'
         r'.{0,20}$'
     )
     # 宽松档：纯编号式章节（用户书库实测存在），必须整档通过分布校验才启用。
@@ -569,6 +570,61 @@ class BookReader:
         self._scan_chapters()
         return True
 
+    # ---------- Markdown 轻量清洗（阅读器以纯文本 textContent 渲染，不做 HTML 排版） ----------
+    # 代码块围栏 ``` 整块原样保留（内部不解析内联语法）；行内标记在普通段落里剥离。
+    _MD_FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})\s*')
+    _MD_HEADING_RE = re.compile(r'^\s{0,3}#{1,6}\s+')
+    _MD_QUOTE_RE = re.compile(r'^\s{0,3}>\s?')
+    _MD_BULLET_RE = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+')
+    _MD_HTML_COMMENT_RE = re.compile(r'<!--.*?-->')
+    _MD_INLINE_CODE_RE = re.compile(r'`([^`]+)`')
+    _MD_BOLD_RE = re.compile(r'\*\*([^*]+)\*\*|__([^_]+)__')
+    _MD_ITALIC_RE = re.compile(r'(?<!\*)\*([^*\n]+)\*(?!\*)|(?<!_)_([^_\n]+)_(?!_)')
+    _MD_STRIKE_RE = re.compile(r'~~([^~]+)~~')
+    _MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]*\)')
+    _MD_IMG_RE = re.compile(r'!\[([^\]]*)\]\([^)]*\)')
+    _MD_HTML_TAG_RE = re.compile(r'<[^>]+>')
+
+    @classmethod
+    def _strip_markdown_syntax(cls, text):
+        """把 Markdown 源码清洗成适合纯文本阅读器展示的可读文本。
+        不引入第三方 markdown 库：剥离标题/列表/引用符号与行内加粗斜体标记，
+        保留正文文字；代码块围栏内的内容原样保留。"""
+        out_lines = []
+        in_fence = False
+        for raw in text.split('\n'):
+            if cls._MD_FENCE_RE.match(raw):
+                in_fence = not in_fence
+                continue  # 围栏符号本身不展示
+            if in_fence:
+                out_lines.append(raw.rstrip())
+                continue
+            line = raw
+            line = cls._MD_HTML_COMMENT_RE.sub('', line)
+            line = cls._MD_HEADING_RE.sub('', line)
+            line = cls._MD_QUOTE_RE.sub('', line)
+            line = cls._MD_BULLET_RE.sub('· ', line)
+            line = cls._MD_IMG_RE.sub(r'[图片: \1]', line)
+            line = cls._MD_LINK_RE.sub(r'\1', line)
+            line = cls._MD_INLINE_CODE_RE.sub(r'\1', line)
+            line = cls._MD_BOLD_RE.sub(r'\1\2', line)
+            line = cls._MD_ITALIC_RE.sub(r'\1\2', line)
+            line = cls._MD_STRIKE_RE.sub(r'\1', line)
+            line = cls._MD_HTML_TAG_RE.sub('', line)
+            out_lines.append(line.rstrip())
+        return '\n'.join(line for line in out_lines if line.strip())
+
+    def load_markdown(self, file_path):
+        """加载 Markdown 文件：复用 TXT 的编码检测，再做轻量语法清洗成纯文本。"""
+        if not self.load_txt(file_path):
+            return False
+        # 章节扫描在清洗之前跑：此时标题行还保留 # 前缀，目录正则能直接识别；
+        # 扫描完再剥语法标记，前端拿到的是干净纯文本。
+        self._scan_chapters()
+        self.content = self._strip_markdown_syntax(self.content)
+        self.current_file = file_path
+        return True
+
     _COMMENT_RE = re.compile(r'(?s)<!--.*?-->')
     _HEAD_RE = re.compile(r'(?is)<head\b[^>]*>.*?</head\s*>')
     _SCRIPT_STYLE_RE = re.compile(r'(?is)<(script|style)\b[^>]*>.*?</\1\s*>')
@@ -705,8 +761,10 @@ class BookReader:
 
     def open_file(self):
         """打开文件对话框"""
-        # 默认筛选：txt+epub 一起显示（ epub 用户不用再手动切筛选 ）
-        file_types = ('Books (*.txt;*.epub)', 'Text Files (*.txt)', 'EPUB Files (*.epub)', 'All Files (*.*)')
+        # 默认筛选：txt/epub/md 一起显示（用户不用再手动切筛选）
+        file_types = ('Books (*.txt;*.epub;*.md;*.markdown)', 'Text Files (*.txt)',
+                      'EPUB Files (*.epub)', 'Markdown Files (*.md;*.markdown)',
+                      'All Files (*.*)')
         result = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=file_types)
 
         if result and len(result) > 0:
@@ -720,6 +778,11 @@ class BookReader:
                     return {'success': True, **packed, 'filename': Path(file_path).name, 'filepath': file_path, 'position': saved_position, 'auto_mode': bool(self.config.get('auto_mode', True))}
             elif ext == '.epub':
                 if self.load_epub(file_path):
+                    saved_position = self.get_progress(file_path)
+                    packed = self._pack_content()
+                    return {'success': True, **packed, 'filename': Path(file_path).name, 'filepath': file_path, 'position': saved_position, 'auto_mode': bool(self.config.get('auto_mode', True))}
+            elif ext in ('.md', '.markdown'):
+                if self.load_markdown(file_path):
                     saved_position = self.get_progress(file_path)
                     packed = self._pack_content()
                     return {'success': True, **packed, 'filename': Path(file_path).name, 'filepath': file_path, 'position': saved_position, 'auto_mode': bool(self.config.get('auto_mode', True))}
