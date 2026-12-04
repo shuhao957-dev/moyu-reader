@@ -44,6 +44,7 @@ class BookReader:
         'text_color': '#333333',
         'text_opacity': 100,
         'progress_bar': False,
+        'bg_color': 'transparent',   # 背景：'transparent' 或 '#RRGGBB'（白/护眼绿/浅灰预设与自定义同格式存储）
         'auto_mode': True,   # 上次使用的翻页模式（自动/手动），打开书时恢复
     }
 
@@ -372,7 +373,7 @@ class BookReader:
 
     def apply_settings(self, width, height, speed, mouse_sense=None,
                        font_size=None, text_color=None, text_opacity=None,
-                       progress_bar=None, hide_delay=None):
+                       progress_bar=None, hide_delay=None, bg_color=None):
         try:
             width, height, speed = int(width), int(height), int(speed)
             if not (150 <= width <= 1200 and 20 <= height <= 600 and 10 <= speed <= 200):
@@ -387,6 +388,9 @@ class BookReader:
             text_color = self.config.get('text_color', '#333333')
         if text_opacity is None:
             text_opacity = self.config.get('text_opacity', 100)
+        # 背景色：未传参时保持现值；'transparent' 或 #RRGGBB
+        if bg_color is None:
+            bg_color = self.config.get('bg_color', 'transparent')
         try:
             font_size, text_opacity = int(font_size), int(text_opacity)
             if not (10 <= font_size <= 48):
@@ -396,15 +400,20 @@ class BookReader:
             if not (isinstance(text_color, str)
                     and re.fullmatch(r'#[0-9a-fA-F]{6}', text_color)):
                 raise ValueError('颜色')
+            if not (bg_color == 'transparent'
+                    or (isinstance(bg_color, str)
+                        and re.fullmatch(r'#[0-9a-fA-F]{6}', bg_color))):
+                raise ValueError('背景色')
         except (TypeError, ValueError, OverflowError):
-            return {'success': False, 'message': '字号须为 10–48，不透明度须为 20–100，颜色须为 #RRGGBB。'}
+            return {'success': False, 'message': '字号须为 10–48，不透明度须为 20–100，颜色与背景色须为 #RRGGBB（背景可为"transparent"）。'}
 
         config = {**self.config,
                   'window': {**self.config['window'], 'width': width, 'height': height},
                   'speed': speed,
                   'font_size': font_size,
                   'text_color': text_color,
-                  'text_opacity': text_opacity}
+                  'text_opacity': text_opacity,
+                  'bg_color': bg_color}
         if mouse_sense is not None:
             config['mouse_sense'] = bool(mouse_sense)
         if progress_bar is not None:
@@ -432,11 +441,12 @@ class BookReader:
         # 隐藏延迟实时生效（无论 mouse_sense 是否改动）：下一个轮询周期即用新值
         if hide_delay is not None and hasattr(self.sense, 'hide_delay'):
             self.sense.hide_delay = config.get('hide_delay', 0.5)
-        # 文字样式立即生效
+        # 文字样式与背景色立即生效
         if self._window is not None:
             try:
                 self._window.evaluate_js(
                     f'applyFontStyle({font_size}, {json.dumps(text_color)}, {text_opacity})')
+                self._window.evaluate_js(f'applyBgColor({json.dumps(bg_color)})')
             except Exception:
                 pass
         return {'success': True, 'config': config}
@@ -2179,6 +2189,14 @@ def get_html():
                 const sz = 'auto ' + Math.round(BLOCK_LINES * getLineHeight()) + 'px';
                 for (const blk of blocks) blk.style.containIntrinsicSize = sz;
             }
+        }
+
+        // --- 背景色（'transparent' 或 #RRGGBB；透明=保持摸鱼本色，纯色=Word 风格） ---
+        function applyBgColor(color) {
+            const c = (typeof color === 'string') ? color.trim() : '';
+            const m = /^#?([0-9a-fA-F]{6})$/.exec(c);
+            document.getElementById('container').style.background =
+                m ? ('#' + m[1]) : 'transparent';
         }
 
         // Controls auto-hide: show on window entry, fade out after 3s.

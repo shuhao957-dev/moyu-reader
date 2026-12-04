@@ -105,6 +105,18 @@ def get_settings_html():
             <span class="opacity-val" id="settings-opacity-val">100%</span>
         </div>
         <p class="mini-hint">调低后文字变淡，可透出后面的工作内容。</p>
+        <label for="settings-bg-preset">背景</label>
+        <div class="inline-row">
+            <select id="settings-bg-preset">
+                <option value="transparent">透明（默认）</option>
+                <option value="#FFFFFF">纯白</option>
+                <option value="#C7EDCC">护眼绿</option>
+                <option value="#D9D9D9">浅灰</option>
+                <option value="custom">自定义…</option>
+            </select>
+            <input id="settings-bg-custom" type="color" value="#FFFFFF" title="自定义背景色（先在下拉选『自定义…』）">
+        </div>
+        <p class="mini-hint">Word 风格预设：护眼豆沙绿、页面外浅灰；选"自定义…"后用取色器任选。</p>
         <label class="check-row" for="settings-mouse-sense">
             <input id="settings-mouse-sense" type="checkbox">
             鼠标感应模式
@@ -194,6 +206,16 @@ def get_settings_html():
             document.getElementById('settings-mouse-sense').checked = !!config.mouse_sense;
             setSetting('hide-delay', config.hide_delay != null ? config.hide_delay : 0.5);
             document.getElementById('settings-progress-bar').checked = !!config.progress_bar;
+            // 背景色回填：预设值直选中；历史自定义色选中"自定义…"并带进取色器
+            {
+                const bg = (config.bg_color || 'transparent').toLowerCase();
+                const sel = document.getElementById('settings-bg-preset');
+                const has = Array.from(sel.options).some(o => o.value === bg);
+                sel.value = has ? bg : 'custom';
+                if (/^#[0-9a-f]{6}$/.test(bg)) {
+                    document.getElementById('settings-bg-custom').value = bg;
+                }
+            }
             document.getElementById('settings-error').textContent = '';
             document.body.classList.add('settings-open');
             document.getElementById('moyu-settings').hidden = false;
@@ -275,7 +297,13 @@ def get_settings_html():
                 document.getElementById('settings-color').value,
                 Number(document.getElementById('settings-opacity').value),
                 document.getElementById('settings-progress-bar').checked,
-                Number(document.getElementById('settings-hide-delay').value)
+                Number(document.getElementById('settings-hide-delay').value),
+                (() => {
+                    const sel = document.getElementById('settings-bg-preset').value;
+                    return sel === 'custom'
+                        ? document.getElementById('settings-bg-custom').value
+                        : sel;
+                })()
             );
             if (!result.success) {
                 document.getElementById('settings-error').textContent = result.message;
@@ -295,6 +323,7 @@ def get_settings_html():
         const config = await pywebview.api.get_config();
         changeSpeed(config.speed);
         applyFontStyle(config.font_size || 14, config.text_color || '#333333', config.text_opacity || 100);
+        applyBgColor(config.bg_color || 'transparent');
         setProgressBarVisible(!!config.progress_bar);
     });
 </script>
