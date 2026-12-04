@@ -99,20 +99,7 @@ class BookReader:
 
     @staticmethod
     def _work_area():
-        """屏幕工作区（排除任务栏/程序坞与菜单栏）。取不到时逐级退回：主屏尺寸 → 保守默认值。"""
-        if sys.platform == 'darwin':
-            try:
-                from AppKit import NSScreen
-                vf = NSScreen.mainScreen().visibleFrame()
-                sf = NSScreen.mainScreen().frame()
-                screen_h = sf.size.height
-                # AppKit 左下原点 → 左上原点（与 pywebview 的 move/x/y 一致）
-                return (vf.origin.x,
-                        screen_h - (vf.origin.y + vf.size.height),
-                        vf.origin.x + vf.size.width,
-                        screen_h - vf.origin.y)
-            except Exception:
-                return 0, 0, 1920, 1080
+        """屏幕工作区（排除任务栏）。取不到时逐级退回：主屏尺寸 → 保守默认值。"""
         try:
             import ctypes
             from ctypes import wintypes
@@ -424,10 +411,6 @@ def _run_installer_elevated(installer_path):
 
 def ensure_dependencies():
     """Check and auto-install missing dependencies. Returns True if OK to proceed."""
-    if sys.platform != 'win32':
-        # macOS：系统自带 WebKit 渲染内核（pywebview 直接可用），透明窗口原生支持，
-        # 无需 WebView2 / .NET Desktop Runtime，直接放行。
-        return True
     import ctypes as _ct
 
     # --- WebView2 (required) ---
@@ -604,16 +587,7 @@ class MouseSenseController:
             pass  # 窗口关闭等竞态下静默失败
 
     def _set_click_through(self, on):
-        """给窗口加/去点击穿透：开启后鼠标点击穿到下层窗口"""
-        if sys.platform == 'darwin':
-            # macOS：NSWindow.ignoresMouseEvents，原生属性直切
-            try:
-                native = getattr(self._window, 'native', None)
-                if native is not None:
-                    native.ignoresMouseEvents = bool(on)
-            except Exception:
-                pass
-            return
+        """给窗口加/去 WS_EX_TRANSPARENT：开启后鼠标点击穿到下层窗口"""
         if sys.platform != 'win32' or not self._hwnd:
             return
         try:
@@ -631,55 +605,29 @@ class MouseSenseController:
         except Exception:
             pass
 
-    def _win_probe(self):
-        """Windows：GetCursorPos 全局鼠标坐标 + GetWindowRect 窗口矩形"""
-        try:
-            import ctypes
-            from ctypes import wintypes
-            user32 = ctypes.windll.user32
-            pt = wintypes.POINT()
-            rect = wintypes.RECT()
-            if not self._hwnd:
-                return None
-            if not user32.GetCursorPos(ctypes.byref(pt)):
-                return None
-            if not user32.GetWindowRect(self._hwnd, ctypes.byref(rect)):
-                return None
-            return rect.left <= pt.x < rect.right and rect.top <= pt.y < rect.bottom
-        except Exception:
-            return None
-
-    def _mac_probe(self):
-        """macOS：NSEvent.mouseLocation 与 NSWindow.frame 同为屏幕坐标系（左下原点），直接比较"""
-        try:
-            from AppKit import NSEvent
-            native = getattr(self._window, 'native', None)
-            if native is None:
-                return None
-            loc = NSEvent.mouseLocation()
-            frame = native.frame()
-            return (frame.origin.x <= loc.x <= frame.origin.x + frame.size.width
-                    and frame.origin.y <= loc.y <= frame.origin.y + frame.size.height)
-        except Exception:
-            return None
-
     def _loop(self):
-        probe = self._mac_probe if sys.platform == 'darwin' else self._win_probe
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        pt = wintypes.POINT()
+        rect = wintypes.RECT()
         hidden = False
         out_since = None
         resume_at = None
         while not self._stop.wait(self.POLL_INTERVAL):
             try:
-                if self._suspended or (sys.platform == 'win32' and not self._hwnd):
+                if self._suspended or not self._hwnd:
                     if hidden:
                         self._force_visible()
                         hidden = False
                     out_since = None
                     resume_at = None
                     continue
-                inside = probe()
-                if inside is None:
+                if not user32.GetCursorPos(ctypes.byref(pt)):
                     continue
+                if not user32.GetWindowRect(self._hwnd, ctypes.byref(rect)):
+                    continue
+                inside = rect.left <= pt.x < rect.right and rect.top <= pt.y < rect.bottom
                 now = time.time()
                 if inside:
                     out_since = None
@@ -720,7 +668,7 @@ def get_html():
         }
 
         body {
-            font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", sans-serif;
+            font-family: "Microsoft YaHei", sans-serif;
             font-size: 14px;
             line-height: 1.6;
             color: #333;
@@ -898,7 +846,7 @@ def get_html():
         let senseResumePending = false; // 淡入后是否待自动恢复滚动
 
         function startScroll() {
-            if (!content || isPaused || scrollFrame) return;
+            if (!isAutoMode || !content || isPaused || scrollFrame) return;
             scrollFrame = requestAnimationFrame(scroll);
         }
 
@@ -928,18 +876,25 @@ def get_html():
 
         function toggleMode() {
             isAutoMode = !isAutoMode;
+            document.body.classList.toggle('manual-pages', !isAutoMode);
             const modeBtn = document.getElementById('mode-btn');
             const indicator = document.getElementById('mode-indicator');
 
             if (isAutoMode) {
+                window.bookPages?.leave();
+                lastTimestamp = 0;
+                startScroll();
                 modeBtn.textContent = '自动';
                 modeBtn.classList.add('active');
                 indicator.textContent = '自动滚动';
             } else {
+                cancelAnimationFrame(scrollFrame);
+                scrollFrame = 0;
                 modeBtn.textContent = '手动';
                 modeBtn.classList.remove('active');
                 indicator.textContent = '手动翻页';
-                updatePageInfo();
+                if (window.bookPages) window.bookPages.enter();
+                else updatePageInfo();
             }
 
             indicator.classList.add('show');
@@ -947,11 +902,14 @@ def get_html():
         }
 
         function updatePageInfo() {
+            if (window.bookPages) return window.bookPages.reflow();
             if (!isAutoMode && content) {
-                pageHeight = document.getElementById('text-display').offsetHeight;
+                const viewport = Math.max(1, document.getElementById('text-display').offsetHeight);
+                const line = parseFloat(getComputedStyle(document.getElementById('text-content')).lineHeight);
+                pageHeight = line > 0 && line <= viewport ? Math.floor(viewport / line) * line : viewport;
                 const contentHeight = document.getElementById('text-content').offsetHeight;
-                totalPages = Math.ceil(contentHeight / pageHeight);
-                currentPage = Math.floor(currentPosition / pageHeight);
+                totalPages = Math.max(1, Math.ceil(contentHeight / pageHeight));
+                currentPage = Math.max(0, Math.min(totalPages - 1, Math.floor(currentPosition / pageHeight)));
             }
         }
 
@@ -972,6 +930,10 @@ def get_html():
 
         function pageUp() {
             if (!isAutoMode && content) {
+                if (window.bookPages) {
+                    window.bookPages.turn(false);
+                    return saveProgress();
+                }
                 currentPage = Math.max(0, currentPage - 1);
                 updatePagePosition();
                 saveProgress();
@@ -980,6 +942,10 @@ def get_html():
 
         function pageDown() {
             if (!isAutoMode && content) {
+                if (window.bookPages) {
+                    window.bookPages.turn(true);
+                    return saveProgress();
+                }
                 currentPage = Math.min(totalPages - 1, currentPage + 1);
                 updatePagePosition();
                 saveProgress();
@@ -987,6 +953,7 @@ def get_html():
         }
 
         function updatePagePosition() {
+            if (window.bookPages) return;
             currentPosition = currentPage * pageHeight;
             const textElement = document.getElementById('text-content');
             textElement.style.transform = `translateY(-${currentPosition}px)`;
@@ -1000,7 +967,9 @@ def get_html():
 
         function saveProgress() {
             if (currentFilePath && content) {
-                pywebview.api.save_progress(currentFilePath, currentPosition);
+                const position = window.bookPages && !isAutoMode
+                    ? {character: window.bookPages.offset} : currentPosition;
+                return pywebview.api.save_progress(currentFilePath, position);
             }
         }
 
@@ -1014,31 +983,47 @@ def get_html():
             }, 5000);
         }
 
-        function openFile() {
-            pywebview.api.open_file().then(result => {
-                if (result.success) {
-                    content = result.content;
-                    currentFile = result.filename;
-                    currentFilePath = result.filepath;
-                    currentPosition = result.position || 0;
-                    isPaused = false;
-                    lastTimestamp = 0;
+        function displayBook(result) {
+            content = result.content;
+            currentFile = result.filename;
+            currentFilePath = result.filepath;
+            currentPosition = typeof result.position === 'number' ? result.position : 0;
+            isPaused = false;
+            lastTimestamp = 0;
 
-                    document.getElementById('text-content').textContent = content;
-                    document.getElementById('text-content').style.transform = `translateY(-${currentPosition}px)`;
+            document.getElementById('text-content').textContent = content;
+            document.getElementById('text-content').style.transform = `translateY(-${currentPosition}px)`;
 
-                    startAutoSave();
+            startAutoSave();
 
-                    if (isAutoMode) {
-                        startScroll();
-                    } else {
-                        updatePageInfo();
-                        currentPage = Math.floor(currentPosition / pageHeight);
-                    }
+            if (window.bookPages && (!isAutoMode || result.position?.character !== undefined)) {
+                if (isAutoMode) {
+                    isAutoMode = false;
+                    window.bookPages.enter(result.position.character);
+                    isAutoMode = true;
+                    window.bookPages.leave();
+                    startScroll();
                 } else {
-                    alert(result.error || '打开文件失败');
+                    window.bookPages.enter(result.position?.character);
                 }
-            }).catch(err => alert('打开文件出错：' + err));
+            } else if (isAutoMode) {
+                startScroll();
+            } else {
+                updatePageInfo();
+                updatePagePosition();
+            }
+            window.bookPages?.showProgress();
+        }
+
+        async function openFile() {
+            try {
+                await saveProgress();
+                const result = await pywebview.api.open_file();
+                if (result.success) displayBook(result);
+                else if (!result.cancelled) alert(result.error || '打开文件失败');
+            } catch (error) {
+                alert('打开文件出错：' + error);
+            }
         }
 
         function closeApp() {
@@ -1138,6 +1123,7 @@ def get_html():
             const b = parseInt(m[1].slice(4, 6), 16);
             const a = Math.min(1, Math.max(0.2, (Number(opacity) || 100) / 100));
             document.body.style.fontSize = Number(size) + 'px';
+            window.bookPages?.reflow();
             document.body.style.color = 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
         }
 
@@ -1165,7 +1151,7 @@ def get_html():
         window.addEventListener('resize', () => {
             if (!isAutoMode && !settingsOpen) {
                 updatePageInfo();
-                currentPage = Math.floor(currentPosition / pageHeight);
+                updatePagePosition();
             }
         });
     </script>

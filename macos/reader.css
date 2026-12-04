@@ -1,0 +1,55 @@
+/* The extra 54 pt in the native window is reserved for these controls. */
+#container { padding: 0 8px 4px; }
+#controls {
+    position: relative;
+    inset: auto;
+    flex: 0 0 54px;
+    min-width: 0;
+    padding: 2px 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+    scrollbar-width: none;
+}
+/* Keep the toolbar in layout throughout the container's opacity transition. */
+body.sense-hidden #controls { display: block !important; visibility: hidden; }
+body.sense-hidden #mode-indicator { display: block; visibility: hidden; }
+#controls { cursor: grab; }
+#controls input[type="range"] { cursor: default; }
+#controls::-webkit-scrollbar { display: none; }
+#speed-control { display: flex; align-items: center; gap: 4px; margin: 0; }
+#mode-indicator { position: static; padding: 0 3px; flex: none; }
+#text-display { min-height: 0; margin-right: 8px; }
+body.manual-pages #text-content { transition: none; }
+#container::after {
+    content: '';
+    position: absolute;
+    bottom: 2px;
+    right: 2px;
+    width: 10px;
+    height: 10px;
+    background: repeating-linear-gradient(135deg, transparent 0 3px, #888 3px 4px);
+    clip-path: polygon(100% 0, 100% 100%, 0 100%);
+    pointer-events: none;
+}
+#text-content, .page-measure {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: normal;
+}
+.page-measure {
+    position: absolute;
+    inset: 0 0 auto;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+#reading-progress {
+    flex: 0 0 16px;
+    align-self: flex-end;
+    margin-right: 10px;
+    font: 10px/16px -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    opacity: .75;
+    pointer-events: none;
+}
