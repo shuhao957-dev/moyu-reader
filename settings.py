@@ -43,6 +43,10 @@ def get_settings_html():
     }
     #moyu-settings input[type="color"] { padding: 2px; height: 30px; flex: 1; }
     #moyu-settings input[type="range"] { padding: 0; accent-color: #666; }
+    #moyu-settings select {
+        width: 100%; padding: 5px 7px; font-size: 13px;
+        border: 1px solid #ccc; border-radius: 5px; background: white;
+    }
     #moyu-settings .presets { display: flex; gap: 6px; margin-top: 5px; }
     #moyu-settings button {
         margin: 0; padding: 5px 9px; font-size: 12px;
@@ -83,6 +87,13 @@ def get_settings_html():
         </div>
         <label for="settings-speed">滚动速度</label>
         <input id="settings-speed" type="number" min="10" max="200" step="1" required>
+        <label for="settings-page-step">手动翻页步长</label>
+        <select id="settings-page-step">
+            <option value="1">整页（默认）</option>
+            <option value="0.5">半页</option>
+            <option value="0.33">约三分之一页</option>
+        </select>
+        <p class="mini-hint">手动模式下一次按键翻多少：想"细嚼慢咽"就选半页。自动滚动不受影响。</p>
         <label for="settings-font-size">文字字号（px）</label>
         <input id="settings-font-size" type="number" min="10" max="48" step="1" required>
         <div class="presets">
@@ -130,6 +141,14 @@ def get_settings_html():
             <button type="button" onclick="setSetting('hide-delay', 2)">宽松 · 2</button>
         </div>
         <p class="mini-hint">环境越"水深火热"调越小，老板路过鼠标一走开就瞬隐。</p>
+        <label for="settings-auto-close">闲置自动关闭（分钟，0=不自动关闭）</label>
+        <input id="settings-auto-close" type="number" min="0" max="1440" step="1" value="0" required>
+        <div class="presets">
+            <button type="button" onclick="setSetting('auto-close', 0)">不关闭 · 0</button>
+            <button type="button" onclick="setSetting('auto-close', 30)">半小时 · 30</button>
+            <button type="button" onclick="setSetting('auto-close', 60)">一小时 · 60</button>
+        </div>
+        <p class="mini-hint">无翻页、鼠标也不在窗口上持续这么久后，自动保存进度并退出——下班忘关的保险丝。翻页或鼠标回到窗口会重置计时。</p>
         <label class="check-row" for="settings-progress-bar">
             <input id="settings-progress-bar" type="checkbox">
             显示底部进度条
@@ -149,6 +168,8 @@ def get_settings_html():
                 <li><kbd>Ctrl+,</kbd> 打开本设置面板</li>
                 <li><kbd>Ctrl+H</kbd> 鼠标感应模式开关</li>
                 <li><kbd>Ctrl+B</kbd> 隐藏 / 恢复右上角按键面板（窗口很小时鼠标躲不开面板，用它在感应模式下让面板彻底让路）</li>
+                <li><kbd>Ctrl+Alt+M</kbd> 召唤 / 隐藏摸鱼窗（<b>全局热键</b>：阅读器没焦点、隐身中也生效——太隐形找不到时按它）</li>
+                <li><kbd>Ctrl+Alt+Q</kbd> 保存进度并退出（<b>全局热键</b>：任何程序里都能按，下班一键保险）</li>
                 <li><kbd>空格</kbd> / <kbd>Enter</kbd>：自动模式=暂停/继续滚动（打开书默认暂停起步，按空格开滚）；手动模式=下一页</li>
                 <li><kbd>任意字母键</kbd> / 方向键 / PageUp·Down：手动模式翻页</li>
                 <li><kbd>Esc</kbd> 关闭面板；无面板打开时退出阅读器</li>
@@ -205,6 +226,8 @@ def get_settings_html():
             document.getElementById('settings-opacity-val').textContent = (config.text_opacity || 100) + '%';
             document.getElementById('settings-mouse-sense').checked = !!config.mouse_sense;
             setSetting('hide-delay', config.hide_delay != null ? config.hide_delay : 0.5);
+            setSetting('page-step', String(config.page_step != null ? config.page_step : 1));
+            setSetting('auto-close', config.auto_close_minutes != null ? config.auto_close_minutes : 0);
             document.getElementById('settings-progress-bar').checked = !!config.progress_bar;
             // 背景色回填：预设值直选中；历史自定义色选中"自定义…"并带进取色器
             {
@@ -303,7 +326,9 @@ def get_settings_html():
                     return sel === 'custom'
                         ? document.getElementById('settings-bg-custom').value
                         : sel;
-                })()
+                })(),
+                Number(document.getElementById('settings-page-step').value),
+                Number(document.getElementById('settings-auto-close').value)
             );
             if (!result.success) {
                 document.getElementById('settings-error').textContent = result.message;
@@ -324,6 +349,7 @@ def get_settings_html():
         changeSpeed(config.speed);
         applyFontStyle(config.font_size || 14, config.text_color || '#333333', config.text_opacity || 100);
         applyBgColor(config.bg_color || 'transparent');
+        applyPageStep(config.page_step || 1);
         setProgressBarVisible(!!config.progress_bar);
     });
 </script>

@@ -32,6 +32,11 @@ class BookReader:
         self.progress = {}
         self.chapters = []   # [{title, offset}]：目录面板数据（load 时扫描）
         self.sense = MouseSenseController(self)
+        # 闲置自动关闭 + 全局热键（v3.2.4）：last_activity 由前端 touch_activity 节流上报
+        self.last_activity = time.time()
+        self.hotkeys = None        # HotkeyController，start_background_services 创建
+        self.idle_watchdog = None  # IdleWatchdog，同上
+        self._pinned_hidden = False   # Ctrl+Alt+M 普通模式下的手动隐身开关
         self.load_progress()
         self.load_config()
 
@@ -46,6 +51,8 @@ class BookReader:
         'progress_bar': False,
         'bg_color': 'transparent',   # 背景：'transparent' 或 '#RRGGBB'（白/护眼绿/浅灰预设与自定义同格式存储）
         'auto_mode': True,   # 上次使用的翻页模式（自动/手动），打开书时恢复
+        'page_step': 1.0,           # 手动翻页步长（1=整页，0.5=半页，0.33≈三分之一页）
+        'auto_close_minutes': 0,    # 闲置自动关闭（分钟，0=不自动关闭；翻页/鼠标活动重置计时）
     }
 
     def load_config(self):
@@ -373,7 +380,8 @@ class BookReader:
 
     def apply_settings(self, width, height, speed, mouse_sense=None,
                        font_size=None, text_color=None, text_opacity=None,
-                       progress_bar=None, hide_delay=None, bg_color=None):
+                       progress_bar=None, hide_delay=None, bg_color=None,
+                       page_step=None, auto_close_minutes=None):
         try:
             width, height, speed = int(width), int(height), int(speed)
             if not (150 <= width <= 1200 and 20 <= height <= 600 and 10 <= speed <= 200):
@@ -391,6 +399,20 @@ class BookReader:
         # 背景色：未传参时保持现值；'transparent' 或 #RRGGBB
         if bg_color is None:
             bg_color = self.config.get('bg_color', 'transparent')
+        # 翻页步长 / 闲置自动关闭：未传参时保持现值
+        if page_step is None:
+            page_step = self.config.get('page_step', 1.0)
+        if auto_close_minutes is None:
+            auto_close_minutes = self.config.get('auto_close_minutes', 0)
+        try:
+            page_step = float(page_step)
+            auto_close_minutes = int(auto_close_minutes)
+            if not (0.1 <= page_step <= 1.0):
+                raise ValueError('翻页步长')
+            if not (0 <= auto_close_minutes <= 1440):
+                raise ValueError('闲置自动关闭')
+        except (TypeError, ValueError, OverflowError):
+            return {'success': False, 'message': '翻页步长须为 0.1–1（1=整页），闲置自动关闭须为 0–1440 分钟（0=不自动关闭）。'}
         try:
             font_size, text_opacity = int(font_size), int(text_opacity)
             if not (10 <= font_size <= 48):
@@ -413,7 +435,11 @@ class BookReader:
                   'font_size': font_size,
                   'text_color': text_color,
                   'text_opacity': text_opacity,
-                  'bg_color': bg_color}
+                  'bg_color': bg_color,
+                  'page_step': page_step,
+                  'auto_close_minutes': auto_close_minutes}
+        # 用户改设置 = 活着：重置闲置计时
+        self.last_activity = time.time()
         if mouse_sense is not None:
             config['mouse_sense'] = bool(mouse_sense)
         if progress_bar is not None:
@@ -447,6 +473,7 @@ class BookReader:
                 self._window.evaluate_js(
                     f'applyFontStyle({font_size}, {json.dumps(text_color)}, {text_opacity})')
                 self._window.evaluate_js(f'applyBgColor({json.dumps(bg_color)})')
+                self._window.evaluate_js(f'applyPageStep({page_step})')
             except Exception:
                 pass
         return {'success': True, 'config': config}
@@ -459,6 +486,113 @@ class BookReader:
         except OSError:
             pass   # 落盘失败不阻断切换，下次打开退回默认
         return {'success': True}
+
+    # ---------- v3.2.4 全局热键 / 闲置自动关闭 ----------
+
+    def touch_activity(self):
+        """前端闲置计时上报：翻页/鼠标在窗口上时调用（JS 端已节流至 30 秒一次）"""
+        self.last_activity = time.time()
+        return True
+
+    def flush_progress(self):
+        """把内存中的进度缓存直接落盘。纯 Python 无 JS 交互——GUI 线程上下文
+        （closing 事件等）安全；翻页 RPC 平时已实时写盘，此法是退出兜底。"""
+        try:
+            with open(self.progress_file, 'w', encoding='utf-8') as f:
+                json.dump(self.progress, f, indent=4, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def sync_save_progress(self):
+        """退出路径专用：限时从前端取「当前书路径+位置快照」并立即写盘。
+
+        pywebview 的 evaluate_js 必须封送到 GUI 线程执行并阻塞等结果——
+        **绝不可在 GUI 线程上下文（closing 事件等）调用**（自己等自己=死锁）；
+        本方法内部用后台线程限时 1.5 秒，超时即放弃（daemon 线程挂着无妨，
+        进程马上退出），保证退出路径永不被 JS 交互卡死。"""
+        def _grab():
+            try:
+                if self._window is None:
+                    return
+                raw = self._window.evaluate_js(
+                    'JSON.stringify({'
+                    'f: (typeof currentFilePath !== "undefined" && currentFilePath) ? currentFilePath : null,'
+                    'p: (typeof virtualBook !== "undefined" && virtualBook.blocks && virtualBook.blocks.length)'
+                    ' ? virtualBook.snapshot() : null})')
+                if not raw or not isinstance(raw, str):
+                    return
+                data = json.loads(raw.strip().strip('"') or 'null')
+                if data and data.get('f') and data.get('p'):
+                    self.save_progress(data['f'], data['p'])
+            except Exception:
+                pass
+        t = threading.Thread(target=_grab, daemon=True, name='moyu-sync-save')
+        t.start()
+        t.join(timeout=1.5)
+
+    def request_quit(self):
+        """保存进度后退出——全局热键 Ctrl+Alt+Q 与闲置自动关闭共用。
+
+        从后台线程调用，三层保障：
+        1. sync_save_progress：限时取前端最新快照写盘（超时放弃不卡退出）；
+        2. closing 事件钩子 flush_progress：纯 Python 落盘（destroy 会触发）；
+        3. Timer 看门狗：destroy 发起 2.5 秒后无条件 os._exit——
+           pywebview 的 destroy 是 Invoke 同步等 GUI 线程，任何死锁都关得掉。"""
+        self.sync_save_progress()
+        def _do_quit():
+            time.sleep(0.2)
+            watchdog = threading.Timer(2.5, lambda: os._exit(0))
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                if self._window is not None:
+                    self._window.destroy()
+            except Exception:
+                os._exit(0)
+            time.sleep(2)
+            os._exit(0)   # destroy 后主循环若迟迟未退出（卡死兜底）
+        threading.Thread(target=_do_quit, name='moyu-quit', daemon=True).start()
+        return True
+
+    def hotkey_toggle_visible(self):
+        """Ctrl+Alt+M 召唤/隐藏切换（阅读器无焦点、隐身中也生效）。
+
+        - 鼠标感应模式：复用 suspend/resume——suspend=强制可见并暂停自动隐身，
+          resume=恢复自动隐身（鼠标不在窗口则下一轮即隐藏）。
+        - 普通模式：手动视觉隐身（淡出+点击穿透），窗口本体活着，再按召回。"""
+        sense = self.sense
+        try:
+            if sense.enabled:
+                if sense._suspended:
+                    sense.resume()
+                else:
+                    sense.suspend()
+                    sense._eval_js('flashNote("已召唤（Ctrl+Alt+M 再按隐藏）")')
+                return
+            self._pinned_hidden = not self._pinned_hidden
+            if self._pinned_hidden:
+                sense._eval_js('moyuSenseHide()')
+                sense._set_click_through(True)
+            else:
+                sense._set_click_through(False)
+                sense._eval_js('moyuSenseShow()')
+                sense._eval_js('flashNote("已召唤（Ctrl+Alt+M 再按隐藏）")')
+        except Exception:
+            pass
+        return True
+
+    def start_background_services(self):
+        """窗口创建后、主循环前启动：全局热键监听 + 闲置看门狗"""
+        try:
+            self.hotkeys = HotkeyController(self)
+            self.hotkeys.start()
+        except Exception:
+            self.hotkeys = None
+        try:
+            self.idle_watchdog = IdleWatchdog(self)
+            self.idle_watchdog.start()
+        except Exception:
+            self.idle_watchdog = None
 
     @staticmethod
     def _decode_score(s):
@@ -715,6 +849,7 @@ class BookReader:
 
     def open_file(self):
         """打开文件对话框"""
+        self.last_activity = time.time()   # 开书 = 活着，重置闲置计时
         # 默认筛选：txt+epub 一起显示（ epub 用户不用再手动切筛选 ）
         file_types = ('Books (*.txt;*.epub)', 'Text Files (*.txt)', 'EPUB Files (*.epub)', 'All Files (*.*)')
         result = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=file_types)
@@ -1137,6 +1272,107 @@ class MouseSenseController:
                         hidden = True
             except Exception:
                 continue  # 单次轮询异常不终止线程
+
+
+class HotkeyController:
+    """全局热键（v3.2.4）：Win32 RegisterHotKey 系统级热键，阅读器无焦点、
+    隐身（点击穿透）状态下也生效——治"太隐形了下班忘记关"。
+
+    - Ctrl+Alt+M：召唤/隐藏切换
+    - Ctrl+Alt+Q：保存进度并退出
+
+    实现要点：
+    - RegisterHotKey(None, ...) 挂到本线程，GetMessageW 消息循环收 WM_HOTKEY；
+      注册与循环必须在同一线程。
+    - 组合被其他程序占用时 RegisterHotKey 返回 0：跳过该热键（打日志），
+      不影响另一个热键，也不影响主程序。
+    - MOD_NOREPEAT：按住不放只触发一次。
+    """
+
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
+    WM_HOTKEY = 0x0312
+    ID_TOGGLE = 1
+    ID_QUIT = 2
+    VK_M = 0x4D
+    VK_Q = 0x51
+
+    def __init__(self, reader):
+        self.reader = reader
+        self._thread = None
+
+    def start(self):
+        if sys.platform != 'win32':
+            return
+        self._thread = threading.Thread(target=self._loop, name='moyu-hotkeys', daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        registered = []
+        for hid, vk, name in ((self.ID_TOGGLE, self.VK_M, 'Ctrl+Alt+M'),
+                              (self.ID_QUIT, self.VK_Q, 'Ctrl+Alt+Q')):
+            try:
+                if user32.RegisterHotKey(None, hid,
+                                         self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT,
+                                         vk):
+                    registered.append(hid)
+                else:
+                    print(f'[moyu] global hotkey {name} is already taken, skipping', file=sys.stderr)
+            except Exception:
+                pass
+        if not registered:
+            return
+        msg = wintypes.MSG()
+        # GetMessageW: WM_QUIT returns 0, error returns -1 (both break the loop)
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) not in (0, -1):
+            if msg.message == self.WM_HOTKEY:
+                try:
+                    if msg.wParam == self.ID_TOGGLE:
+                        self.reader.hotkey_toggle_visible()
+                    elif msg.wParam == self.ID_QUIT:
+                        self.reader.request_quit()
+                except Exception:
+                    pass
+        for hid in registered:
+            try:
+                user32.UnregisterHotKey(None, hid)
+            except Exception:
+                pass
+
+
+class IdleWatchdog:
+    """闲置自动关闭（v3.2.4）：无翻页、鼠标不在窗口上持续 N 分钟后保存进度退出。
+
+    分钟数从配置实时读取（改设置即生效，0=不自动关闭）；
+    活动时间戳由前端 touch_activity 节流上报 + 后端各 API 调用时顺手刷新。
+    """
+
+    CHECK_INTERVAL = 30
+
+    def __init__(self, reader):
+        self.reader = reader
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name='moyu-idle-watchdog', daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.wait(self.CHECK_INTERVAL):
+            try:
+                minutes = float(getattr(self.reader, 'config', {}).get('auto_close_minutes', 0) or 0)
+                if minutes <= 0:
+                    continue
+                if time.time() - self.reader.last_activity >= minutes * 60:
+                    self.reader.request_quit()
+                    return
+            except Exception:
+                continue  # 单次检查异常不终止线程
 
 
 def load_virtual_js():
@@ -1905,7 +2141,7 @@ def get_html():
                 const lh = getLineHeight();
                 // pageDown(floor) 的镜像逆映射(ceil)：当前首行成为上一页的页尾腰斩行，
                 // 再往上翻时它会完整重现——与下翻语义完全对称，来回翻页位置严格可逆
-                let target = Math.ceil((currentPosition - viewHeight()) / lh) * lh;
+                let target = Math.ceil((currentPosition - pageStepPx()) / lh) * lh;
                 // 防御：视口不足一行时至少上翻一行
                 if (target >= currentPosition) target = currentPosition - lh;
                 currentPosition = Math.max(0, target);
@@ -1921,7 +2157,7 @@ def get_html():
                 const lh = getLineHeight();
                 // 下一页起点 = 视口底部所在行的行首（floor）：页尾被截断的行完整重现于下页开头，
                 // 任何行都不会被跳过（ceil 会把腰斩行的下半截永远留在屏外，等于跳行）
-                let target = Math.floor((currentPosition + viewHeight()) / lh) * lh;
+                let target = Math.floor((currentPosition + pageStepPx()) / lh) * lh;
                 // 防御：视口不足一行时至少下翻一行
                 if (target <= currentPosition) target = currentPosition + lh;
                 // 剩余内容本页已显示完（下一页首行不存在）：到底，不再翻
@@ -2024,6 +2260,7 @@ def get_html():
         }
 
         document.addEventListener('keydown', (e) => {
+            touchActivity();   // 任何按键（含翻页）= 活着，重置闲置计时
             if (e.ctrlKey && e.key === ',') {
                 e.preventDefault();
                 openSettings();
@@ -2199,6 +2436,31 @@ def get_html():
                 m ? ('#' + m[1]) : 'transparent';
         }
 
+        // --- 手动翻页步长（1=整页，0.5=半页，0.33≈三分之一页；Python 端保存后调用） ---
+        let pageStepRatio = 1;
+        function applyPageStep(ratio) {
+            const r = Number(ratio);
+            if (r >= 0.1 && r <= 1) pageStepRatio = r;
+        }
+        function pageStepPx() {
+            // 步长 = 视口高 × 比例；至少一行（防御小窗口/极端比例）
+            return Math.max(viewHeight() * pageStepRatio, getLineHeight());
+        }
+
+        // --- 闲置计时上报（v3.2.4 自动关闭）：翻页/鼠标在窗口上时报告"还活着"。
+        //     节流 30 秒一次，避免高频 mousemove 打爆 JS 桥。 ---
+        let lastTouchSent = 0;
+        function touchActivity() {
+            const now = Date.now();
+            if (now - lastTouchSent < 30000) return;
+            lastTouchSent = now;
+            try {
+                if (window.pywebview && pywebview.api && pywebview.api.touch_activity) {
+                    pywebview.api.touch_activity().catch(() => {});
+                }
+            } catch (err) { /* 桥未就绪等竞态下静默 */ }
+        }
+
         // Controls auto-hide: show on window entry, fade out after 3s.
         // Mouse movement inside the window does NOT re-trigger the panel;
         // only leaving the window and re-entering does.
@@ -2257,6 +2519,9 @@ def get_html():
         containerEl.addEventListener('mousemove', pokeCursor);
         containerEl.addEventListener('mouseenter', pokeCursor);
         pokeCursor();
+        // 鼠标在窗口上 = 活着：同样喂闲置计时（touchActivity 自带 30 秒节流）
+        containerEl.addEventListener('mousemove', touchActivity);
+        containerEl.addEventListener('mouseenter', touchActivity);
 
         window.addEventListener('resize', () => {
             // 窗口尺寸或字号变化会改变行高，当前页首可能落在行中间：重新对齐（floor 回退，不跳行）
@@ -2304,6 +2569,13 @@ def create_reader_window(api):
         if api.config.get('mouse_sense'):
             api.sense.set_enabled(True)
     window.events.shown += _on_shown
+    # 关闭兜底（Alt+F4 等意外关闭路径）：纯 Python 落盘内存进度缓存后放行。
+    # 注意：本钩子在 GUI 线程上下文执行——绝不可调 evaluate_js（Invoke 排队
+    # 等自己返回 = 死锁，正是 v3.2.4 首版"无响应"挂死的根因）。
+    def _on_closing():
+        api.flush_progress()
+        return True
+    window.events.closing += _on_closing
     api.close = lambda: window.destroy()
     return window
 
@@ -2313,4 +2585,5 @@ if __name__ == '__main__':
         sys.exit(0)
     api = BookReader()
     window = create_reader_window(api)
+    api.start_background_services()   # 全局热键（Ctrl+Alt+M/Q）+ 闲置自动关闭看门狗
     webview.start()
