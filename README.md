@@ -142,9 +142,9 @@ pyinstaller MoyuReader_v3.2.spec
 ## 鸣谢
 
 - **Socsal**：感谢其 Pull Request [#1《修复透明背景并将设置合并为单程序》](https://github.com/shuhao957-dev/moyu-reader/pull/1)，解决了早期「设置需要分窗口进行」的问题。
-- **星星不在家（热心网友）**：感谢提供虚拟滚动渲染优化方案（私聊发送文件与工作区，未走 PR）。v3.1 引入的真·虚拟滚动渲染（windowing）核心思路来源于此，让 6MB+ 的 EPUB 也能流畅打开、翻页零抖动。
-- **肉丸泡沫（热心网友）**：感谢提供 macOS Intel 版移植——原生 Swift 应用与 x86_64 构建脚本（私聊发送源码，未走 PR），见 [mac-intel 分支](https://github.com/shuhao957-dev/moyu-reader/tree/mac-intel)。
-- **JenniferH-H**：感谢通过 Pull Request [#4](https://github.com/shuhao957-dev/moyu-reader/pull/4) 贡献 macOS Apple 芯片原生版——基于 v3.2.7 的 Swift + AppKit/WebKit 移植，含 ⌘ 快捷键与自定义快捷键，见 [macos/ 目录](https://github.com/shuhao957-dev/moyu-reader/tree/main/macos)。
+- **星星不在家（小红书网友老师）**：感谢提供虚拟滚动渲染优化方案（私聊发送文件与工作区，未走 PR）。v3.1 引入的真·虚拟滚动渲染（windowing）核心思路来源于此，让 6MB+ 的 EPUB 也能流畅打开、翻页零抖动。
+- **肉丸泡沫（小红书网友老师）**：感谢提供 macOS Intel 版移植——原生 Swift 应用与 x86_64 构建脚本（私聊发送源码，未走 PR），见 [mac-intel 分支](https://github.com/shuhao957-dev/moyu-reader/tree/mac-intel)。
+- **JenniferH-H 老师（小红书 ID：财运已在我身）**：感谢通过 Pull Request [#4](https://github.com/shuhao957-dev/moyu-reader/pull/4) 贡献 macOS Apple 芯片原生版——基于 v3.2.7 的 Swift + AppKit/WebKit 移植，含 ⌘ 快捷键与自定义快捷键，见 [macos/ 目录](https://github.com/shuhao957-dev/moyu-reader/tree/main/macos)。
 - 本软件由 **Claude、GLM、Hy** 共同编写。
 
 ## 贡献
