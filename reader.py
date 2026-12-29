@@ -53,6 +53,19 @@ class BookReader:
         'auto_mode': True,   # 上次使用的翻页模式（自动/手动），打开书时恢复
         'page_step': 1.0,           # 手动翻页步长（1=整页，0.5=半页，0.33≈三分之一页）
         'auto_close_minutes': 0,    # 闲置自动关闭（分钟，0=不自动关闭；翻页/鼠标活动重置计时）
+        # v3.2.6 自定义快捷键：组合串小写、加号分隔（如 'ctrl+alt+m'）；
+        # 主键 = 单个可打印 ASCII 字符或命名键（f1-f12/space/tab/arrowup…）。
+        # global_* 需含 Ctrl 或 Alt 修饰（防误触）；全部组合两两互不相同（保存时校验）
+        'hotkeys': {
+            'global_show': 'ctrl+alt+m',   # 全局召唤/隐藏（RegisterHotKey 系统级）
+            'global_quit': 'ctrl+alt+q',   # 全局保存并退出
+            'search': 'ctrl+f',            # 窗口内：搜索全书
+            'toc': 'ctrl+t',               # 窗口内：目录
+            'settings': 'ctrl+,',          # 窗口内：设置面板
+            'sense': 'ctrl+h',             # 窗口内：鼠标感应开关
+            'panel': 'ctrl+b',             # 窗口内：隐藏/恢复按键面板
+            'mode': 'm',                   # 窗口内：自动/手动切换
+        },
     }
 
     def load_config(self):
@@ -471,7 +484,7 @@ class BookReader:
     def apply_settings(self, width, height, speed, mouse_sense=None,
                        font_size=None, text_color=None, text_opacity=None,
                        progress_bar=None, hide_delay=None, bg_color=None,
-                       page_step=None, auto_close_minutes=None):
+                       page_step=None, auto_close_minutes=None, hotkeys=None):
         try:
             width, height, speed = int(width), int(height), int(speed)
             if not (150 <= width <= 1200 and 20 <= height <= 600 and 10 <= speed <= 200):
@@ -542,6 +555,32 @@ class BookReader:
             if _hd is None or not (0 <= _hd <= 5):
                 return {'success': False, 'message': '离开隐藏延迟须为 0–5 秒（0=立刻）。'}
             config['hide_delay'] = _hd
+        # v3.2.6 自定义快捷键：合并 + 校验（格式合法 / 全局热键需 Ctrl·Alt / 两两不重复）
+        hk_old = dict(self.config.get('hotkeys') or {})
+        hk_merged = {**self.DEFAULT_CONFIG['hotkeys'], **hk_old}
+        if hotkeys is not None:
+            if not isinstance(hotkeys, dict):
+                return {'success': False, 'message': '快捷键数据格式不对。'}
+            for _field in self.DEFAULT_CONFIG['hotkeys']:
+                if _field in hotkeys and hotkeys[_field] is not None:
+                    hk_merged[_field] = str(hotkeys[_field]).strip().lower()
+            _hk_errors = []
+            for _field, _combo in hk_merged.items():
+                if HotkeyController.parse_hotkey(_combo) is None:
+                    _hk_errors.append(f'"{_combo}" 不是有效按键组合')
+            _hk_labels = {'global_show': '召唤/隐藏', 'global_quit': '保存并退出'}
+            for _field in ('global_show', 'global_quit'):
+                _parsed = HotkeyController.parse_hotkey(hk_merged[_field])
+                if _parsed is not None and not (
+                        _parsed[0] & (HotkeyController.MOD_CONTROL
+                                       | HotkeyController.MOD_ALT
+                                       | HotkeyController.MOD_WIN)):
+                    _hk_errors.append(f'全局热键（{_hk_labels[_field]}）需含 Ctrl 或 Alt（防误触）')
+            if len(set(hk_merged.values())) != len(hk_merged):
+                _hk_errors.append('有两个功能用了相同组合')
+            if _hk_errors:
+                return {'success': False, 'message': '快捷键未保存：' + '；'.join(_hk_errors) + '。'}
+        config['hotkeys'] = hk_merged
         # 翻页模式没有设置面板表单入口，必须显式保留，否则保存一次设置就丢
         config['auto_mode'] = bool(self.config.get('auto_mode', True))
         try:
@@ -564,8 +603,29 @@ class BookReader:
                     f'applyFontStyle({font_size}, {json.dumps(text_color)}, {text_opacity})')
                 self._window.evaluate_js(f'applyBgColor({json.dumps(bg_color)})')
                 self._window.evaluate_js(f'applyPageStep({page_step})')
+                self._window.evaluate_js(f'applyKeys({json.dumps(hk_merged)})')
             except Exception:
                 pass
+        # v3.2.6：改了快捷键 → 全局热键注销旧组合、注册新组合（窗口内键改配置即生效）
+        if hotkeys is not None:
+            _hk_ctl = getattr(self, 'hotkeys', None)
+            _hk_res = {'ok': True}
+            if _hk_ctl is not None:
+                try:
+                    _hk_res = _hk_ctl.reconfigure()
+                except Exception:
+                    _hk_res = {'ok': True}   # 热键系统不可用时不阻断其他设置
+            if not _hk_res.get('ok'):
+                # 新组合被其他程序占用：线程侧已回滚注册，这里回滚配置保持新旧一致
+                config['hotkeys'] = hk_old
+                try:
+                    self._atomic_write_json(self.config_file, config)
+                except OSError:
+                    pass
+                self.config = config
+                _taken = '、'.join(_hk_res.get('failed') or [])
+                return {'success': False,
+                        'message': f'全局热键 {_taken} 已被其他程序占用，快捷键保持原样，其他设置已保存。换个组合再试。'}
         return {'success': True, 'config': config}
 
     def set_auto_mode(self, enabled):
@@ -582,6 +642,28 @@ class BookReader:
     def touch_activity(self):
         """前端闲置计时上报：翻页/鼠标在窗口上时调用（JS 端已节流至 30 秒一次）"""
         self.last_activity = time.time()
+        return True
+
+    def hotkey_capture_begin(self):
+        """v3.2.6：设置面板捕获全局热键输入前挂起已注册热键——防"想输入旧退出
+        组合、旧键还活着当场把程序退了"的自杀问题。捕获结束必须配对调用
+        hotkey_capture_end 恢复。"""
+        _ctl = getattr(self, 'hotkeys', None)
+        if _ctl is not None:
+            try:
+                _ctl.suspend()
+            except Exception:
+                pass
+        return True
+
+    def hotkey_capture_end(self):
+        """v3.2.6：捕获结束，按当前配置恢复全局热键注册"""
+        _ctl = getattr(self, 'hotkeys', None)
+        if _ctl is not None:
+            try:
+                _ctl.resume()
+            except Exception:
+                pass
         return True
 
     def flush_progress(self):
@@ -642,19 +724,26 @@ class BookReader:
         return True
 
     def hotkey_toggle_visible(self):
-        """Ctrl+Alt+M 召唤/隐藏切换（阅读器无焦点、隐身中也生效）。
+        """全局召唤热键的切换动作（阅读器无焦点、隐身中也生效）。
 
         - 鼠标感应模式：复用 suspend/resume——suspend=强制可见并暂停自动隐身，
           resume=恢复自动隐身（鼠标不在窗口则下一轮即隐藏）。
         - 普通模式：手动视觉隐身（淡出+点击穿透），窗口本体活着，再按召回。"""
         sense = self.sense
+        # v3.2.6：提示文案跟随用户自定义的召唤键
+        try:
+            _hk = self.config.get('hotkeys') or {}
+            _key = (_hk.get('global_show') or 'ctrl+alt+m').upper()
+        except Exception:
+            _key = 'CTRL+ALT+M'
+        _note = f'flashNote("已召唤（{_key} 再按隐藏）")'
         try:
             if sense.enabled:
                 if sense._suspended:
                     sense.resume()
                 else:
                     sense.suspend()
-                    sense._eval_js('flashNote("已召唤（Ctrl+Alt+M 再按隐藏）")')
+                    sense._eval_js(_note)
                 return
             self._pinned_hidden = not self._pinned_hidden
             if self._pinned_hidden:
@@ -663,7 +752,7 @@ class BookReader:
             else:
                 sense._set_click_through(False)
                 sense._eval_js('moyuSenseShow()')
-                sense._eval_js('flashNote("已召唤（Ctrl+Alt+M 再按隐藏）")')
+                sense._eval_js(_note)
         except Exception:
             pass
         return True
@@ -1362,57 +1451,172 @@ class MouseSenseController:
 
 
 class HotkeyController:
-    """全局热键（v3.2.4）：Win32 RegisterHotKey 系统级热键，阅读器无焦点、
-    隐身（点击穿透）状态下也生效——治"太隐形了下班忘记关"。
+    """全局热键（v3.2.4 引入，v3.2.6 起支持自定义）：Win32 RegisterHotKey
+    系统级热键，阅读器无焦点、隐身（点击穿透）状态下也生效——治"太隐形了
+    下班忘记关"。
 
-    - Ctrl+Alt+M：召唤/隐藏切换
-    - Ctrl+Alt+Q：保存进度并退出
+    - global_show：召唤/隐藏切换；global_quit：保存进度并退出
+      （组合从 config['hotkeys'] 读取，设置面板可自定义）
 
-    实现要点：
+    实现要点（v3.2.6 重写）：
     - RegisterHotKey(None, ...) 挂到本线程，GetMessageW 消息循环收 WM_HOTKEY；
-      注册与循环必须在同一线程。
-    - 组合被其他程序占用时 RegisterHotKey 返回 0：跳过该热键（打日志），
-      不影响另一个热键，也不影响主程序。
+      注册与注销必须在同一线程——改键/挂起请求由主线程 PostThreadMessageW
+      投递 WM_APP+1，热键线程注销旧组合、注册新组合（事务式，失败整体回滚）。
+    - 新组合被其他程序占用：自动回滚到旧组合，失败名单带回主线程提示用户。
+    - 设置面板捕获全局热键输入前先 suspend（防"想输入旧退出组合、旧键还活着
+      当场把程序退了"的自杀问题），捕获结束 resume。
     - MOD_NOREPEAT：按住不放只触发一次。
     """
 
     MOD_ALT = 0x0001
     MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    MOD_WIN = 0x0008
     MOD_NOREPEAT = 0x4000
     WM_HOTKEY = 0x0312
+    WM_APP_CMD = 0x8001   # WM_APP+1：主线程投递的改键/挂起命令
     ID_TOGGLE = 1
     ID_QUIT = 2
-    VK_M = 0x4D
-    VK_Q = 0x51
+
+    # 命名主键 → VK 码（字母数字直接 ord，符号走 VkKeyScanW 随键盘布局查）
+    _NAMED_VK = {
+        'space': 0x20, 'tab': 0x09, 'arrowup': 0x26, 'arrowdown': 0x28,
+        'arrowleft': 0x25, 'arrowright': 0x27, 'home': 0x24, 'end': 0x23,
+        'pageup': 0x21, 'pagedown': 0x22, 'insert': 0x2D, 'delete': 0x2E,
+        'escape': 0x1B, 'backspace': 0x08,
+    }
 
     def __init__(self, reader):
         self.reader = reader
         self._thread = None
+        self._tid = None
+        self._desired = []    # [(hid, mods|NOREPEAT, vk, name)]：当前应注册的组合
+        self._registered = []  # 实际注册成功的 hid（热键线程私有）
+        self._cmd_lock = threading.Lock()
+        self._cmd_event = threading.Event()
+        self._cmd_kind = None       # 'suspend' | 'resume' | 'reconfigure'
+        self._cmd_desired = None
+        self._cmd_result = None
+
+    # ---------- 组合串解析（主线程与测试共用） ----------
+
+    @classmethod
+    def parse_hotkey(cls, combo):
+        """'ctrl+alt+m' → (mods, vk)；不合法返回 None。
+        格式：小写、'+' 分隔，修饰键在前主键在最后；主键 = 单个可打印 ASCII
+        字符或命名键（f1-f12/space/tab/arrowup…）。"""
+        if not isinstance(combo, str):
+            return None
+        parts = [p.strip().lower() for p in combo.split('+') if p.strip()]
+        if not parts:
+            return None
+        mods = 0
+        for p in parts[:-1]:
+            if p == 'ctrl':
+                mods |= cls.MOD_CONTROL
+            elif p == 'alt':
+                mods |= cls.MOD_ALT
+            elif p == 'shift':
+                mods |= cls.MOD_SHIFT
+            elif p == 'win':
+                mods |= cls.MOD_WIN
+            else:
+                return None
+        vk = cls.vk_from_key(parts[-1])
+        if vk is None:
+            return None
+        return mods, vk
+
+    @classmethod
+    def vk_from_key(cls, key):
+        """主键名 → Windows VK 码；查不到返回 None"""
+        if len(key) == 1:
+            if not key.isascii() or not key.isprintable():
+                return None
+            if 'a' <= key <= 'z':
+                return ord(key.upper())
+            if '0' <= key <= '9':
+                return ord(key)
+            try:
+                import ctypes
+                r = ctypes.windll.user32.VkKeyScanW(ord(key))
+                if r == -1 or r == 0xFFFF:
+                    return None
+                return r & 0xFF
+            except Exception:
+                return None
+        m = re.fullmatch(r'f([1-9]|1[0-2])', key)
+        if m:
+            return 0x70 + int(m.group(1)) - 1
+        return cls._NAMED_VK.get(key)
+
+    # ---------- 公共接口（主线程调用） ----------
 
     def start(self):
         if sys.platform != 'win32':
             return
+        self._desired = self._combos_from_config()
         self._thread = threading.Thread(target=self._loop, name='moyu-hotkeys', daemon=True)
         self._thread.start()
+
+    def _combos_from_config(self):
+        """global_show/global_quit 组合：解析失败回退默认（坏配置不崩）"""
+        try:
+            hk = getattr(self.reader, 'config', {}).get('hotkeys') or {}
+        except Exception:
+            hk = {}
+        out = []
+        for hid, field, dflt in ((self.ID_TOGGLE, 'global_show', 'ctrl+alt+m'),
+                                 (self.ID_QUIT, 'global_quit', 'ctrl+alt+q')):
+            raw = str(hk.get(field) or dflt).strip().lower()
+            parsed = self.parse_hotkey(raw) or self.parse_hotkey(dflt)
+            mods, vk = parsed
+            out.append((hid, mods | self.MOD_NOREPEAT, vk, raw))
+        return out
+
+    def suspend(self):
+        """设置面板捕获全局热键输入前：注销全部热键（保留 desired 供恢复）"""
+        return self._send_cmd('suspend')
+
+    def resume(self):
+        """捕获结束：按 desired 恢复注册（幂等；被占用的跳过并记日志）"""
+        return self._send_cmd('resume')
+
+    def reconfigure(self):
+        """按最新 config 重新注册；新组合有被占用的 → 整体回滚到旧组合并报错"""
+        return self._send_cmd('reconfigure', desired=self._combos_from_config())
+
+    def _send_cmd(self, kind, desired=None, timeout=3.0):
+        if sys.platform != 'win32' or self._thread is None or self._tid is None:
+            return {'ok': True, 'noop': True}
+        with self._cmd_lock:
+            self._cmd_kind = kind
+            self._cmd_desired = desired
+            self._cmd_result = None
+            self._cmd_event.clear()
+            try:
+                import ctypes
+                posted = ctypes.windll.user32.PostThreadMessageW(
+                    self._tid, self.WM_APP_CMD, 0, 0)
+            except Exception:
+                posted = 0
+            if not posted:
+                self._cmd_kind = None
+                return {'ok': False, 'message': '热键线程不可用'}
+            if not self._cmd_event.wait(timeout):
+                self._cmd_kind = None
+                return {'ok': False, 'message': '热键线程无响应'}
+            return self._cmd_result or {'ok': True}
+
+    # ---------- 热键线程 ----------
 
     def _loop(self):
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.windll.user32
-        registered = []
-        for hid, vk, name in ((self.ID_TOGGLE, self.VK_M, 'Ctrl+Alt+M'),
-                              (self.ID_QUIT, self.VK_Q, 'Ctrl+Alt+Q')):
-            try:
-                if user32.RegisterHotKey(None, hid,
-                                         self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT,
-                                         vk):
-                    registered.append(hid)
-                else:
-                    print(f'[moyu] global hotkey {name} is already taken, skipping', file=sys.stderr)
-            except Exception:
-                pass
-        if not registered:
-            return
+        self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        self._registered = []
+        self._apply_desired(user32, self._desired)
         msg = wintypes.MSG()
         # GetMessageW: WM_QUIT returns 0, error returns -1 (both break the loop)
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) not in (0, -1):
@@ -1424,9 +1628,60 @@ class HotkeyController:
                         self.reader.request_quit()
                 except Exception:
                     pass
-        for hid in registered:
+            elif msg.message == self.WM_APP_CMD:
+                self._handle_cmd(user32)
+        for hid in list(self._registered):
             try:
                 user32.UnregisterHotKey(None, hid)
+            except Exception:
+                pass
+        self._registered = []
+
+    def _handle_cmd(self, user32):
+        kind = self._cmd_kind
+        desired = self._cmd_desired
+        if kind is None:
+            return   # 过期的唤醒（主线程已超时放弃）：忽略，不动 event
+        self._cmd_kind = None
+        result = {'ok': True}
+        if kind == 'suspend':
+            self._unregister_all(user32)
+        elif kind == 'resume':
+            self._unregister_all(user32)
+            self._apply_desired(user32, self._desired)
+        elif kind == 'reconfigure':
+            old = self._desired
+            self._unregister_all(user32)
+            self._desired = desired or []
+            self._apply_desired(user32, self._desired)
+            if len(self._registered) < len(self._desired):
+                # 新组合有被占用的：整体回滚到旧组合，不留"半新半旧"中间态
+                failed = [name for hid, mods, vk, name in self._desired
+                          if hid not in self._registered]
+                self._unregister_all(user32)
+                self._desired = old
+                self._apply_desired(user32, old)
+                result = {'ok': False, 'failed': failed, 'rolled_back': True}
+        self._cmd_result = result
+        self._cmd_event.set()
+
+    def _unregister_all(self, user32):
+        for hid in list(self._registered):
+            try:
+                user32.UnregisterHotKey(None, hid)
+            except Exception:
+                pass
+        self._registered = []
+
+    def _apply_desired(self, user32, desired):
+        self._registered = []
+        for hid, mods, vk, name in desired:
+            try:
+                if user32.RegisterHotKey(None, hid, mods, vk):
+                    self._registered.append(hid)
+                else:
+                    print(f'[moyu] global hotkey {name} is already taken, skipping',
+                          file=sys.stderr)
             except Exception:
                 pass
 
@@ -2346,21 +2601,48 @@ def get_html():
             pywebview.api.close();
         }
 
+        // --- v3.2.6 自定义快捷键：组合串与后端 config['hotkeys'] 同格式 ---
+        window.moyuKeys = {
+            search: 'ctrl+f', toc: 'ctrl+t', settings: 'ctrl+,',
+            sense: 'ctrl+h', panel: 'ctrl+b', mode: 'm'
+        };
+        window.applyKeys = function (hk) {
+            try { Object.assign(window.moyuKeys, hk || {}); } catch (e) {}
+        };
+        // 事件 → 组合串（'ctrl+alt+m'）；修饰键单独按下返回 ''（继续等完整组合）
+        window.moyuComboFromEvent = function (e) {
+            const parts = [];
+            if (e.ctrlKey) parts.push('ctrl');
+            if (e.altKey) parts.push('alt');
+            if (e.shiftKey) parts.push('shift');
+            if (e.metaKey) parts.push('win');
+            let k = (e.key || '').toLowerCase();
+            if (!k) return '';
+            if (k === 'control' || k === 'shift' || k === 'alt' || k === 'meta') return '';
+            if (k === ' ') k = 'space';
+            if (k.length === 1 && !/[ -~]/.test(k)) return '';   // 非可打印 ASCII（输入法/死键）不收
+            if (k.length > 1 && !/^(f([1-9]|1[0-2])|space|tab|arrowup|arrowdown|arrowleft|arrowright|home|end|pageup|pagedown|insert|delete)$/.test(k)) return '';
+            parts.push(k);
+            return parts.join('+');
+        };
+
         document.addEventListener('keydown', (e) => {
             touchActivity();   // 任何按键（含翻页）= 活着，重置闲置计时
-            if (e.ctrlKey && e.key === ',') {
+            const combo = window.moyuComboFromEvent(e);
+            // v3.2.6：功能键组合可自定义；settings/sense/panel 在设置面板开着时也响应
+            if (combo && combo === window.moyuKeys.settings) {
                 e.preventDefault();
                 openSettings();
                 return;
             }
-            if (e.ctrlKey && (e.key === 'h' || e.key === 'H')) {
+            if (combo && combo === window.moyuKeys.sense) {
                 e.preventDefault();
                 pywebview.api.sense_toggle().then(enabled => {
                     flashNote(enabled ? '鼠标感应：开' : '鼠标感应：关');
                 }).catch(() => {});
                 return;
             }
-            if (e.ctrlKey && (e.key === 'b' || e.key === 'B')) {
+            if (combo && combo === window.moyuKeys.panel) {
                 e.preventDefault();
                 toggleControlsLock();
                 return;
@@ -2372,10 +2654,10 @@ def get_html():
                 }
                 return;
             }
-            // 面板优先级：目录 > 搜索条。开着时 Esc（或再按 Ctrl+T）关闭，
+            // 面板优先级：目录 > 搜索条。开着时 Esc（或再按目录键）关闭，
             // 其余全局键（翻页/退出/再开别的面板）不响应
             if (document.body.classList.contains('toc-open')) {
-                if (e.key === 'Escape' || (e.ctrlKey && (e.key === 't' || e.key === 'T'))) {
+                if (e.key === 'Escape' || (combo && combo === window.moyuKeys.toc)) {
                     e.preventDefault();
                     closeToc();
                 }
@@ -2385,20 +2667,20 @@ def get_html():
                 if (e.key === 'Escape') { e.preventDefault(); closeSearch(); }
                 return;
             }
-            // v3.0: Ctrl+F 搜索条 / Ctrl+T 目录
-            if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
+            // 搜索条 / 目录（v3.0 起，v3.2.6 组合可自定义）
+            if (combo && combo === window.moyuKeys.search) {
                 e.preventDefault();
                 setSearchBarOpen(true);
                 return;
             }
-            if (e.ctrlKey && (e.key === 't' || e.key === 'T')) {
+            if (combo && combo === window.moyuKeys.toc) {
                 e.preventDefault();
                 openToc();
                 return;
             }
             if (e.key === 'Escape') {
                 closeApp();
-            } else if (e.key === 'm' || e.key === 'M') {
+            } else if (combo === window.moyuKeys.mode) {
                 toggleMode();
             } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
                 e.preventDefault();
@@ -2568,7 +2850,9 @@ def get_html():
             controlsLocked = !controlsLocked;
             if (controlsLocked) {
                 hideControls();
-                flashNote('按键面板已隐藏（Ctrl+B 恢复）');
+                // v3.2.6：提示跟随用户自定义的面板键
+                const hk = (window.moyuKeys && window.moyuKeys.panel) || 'ctrl+b';
+                flashNote('按键面板已隐藏（' + hk.toUpperCase() + ' 恢复）');
             } else {
                 showControls();
                 flashNote('按键面板已恢复');

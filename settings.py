@@ -67,6 +67,23 @@ def get_settings_html():
     #moyu-settings #settings-save { background: #555b66; border-color: #555b66; color: white; }
     #moyu-settings .hint { margin-top: 8px; color: #888; font-size: 11px; }
     #moyu-settings #settings-error { color: #b42318; margin-top: 8px; font-size: 12px; }
+    #moyu-settings details.hotkeys { margin-top: 10px; font-size: 12px; }
+    #moyu-settings details.hotkeys summary { cursor: pointer; color: #555; }
+    #moyu-settings .hk-row { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; }
+    #moyu-settings .hk-row span { flex: 1; font-size: 12px; color: #444; }
+    #moyu-settings .hk-row input {
+        width: 110px; flex: none; padding: 4px 6px; font-size: 12px;
+        text-align: center; cursor: pointer;
+    }
+    #moyu-settings .hk-row input.armed {
+        border-color: #4a7fd4; background: #eef3fc; color: #4a7fd4;
+    }
+    #moyu-settings .hk-row button { flex: none; padding: 4px 8px; }
+    #moyu-settings .hk-reset { margin-top: 8px; }
+    #moyu-settings kbd {
+        background: #eee; border: 1px solid #ccc; border-radius: 3px;
+        padding: 0 4px; font-size: 11px;
+    }
 </style>
 <section id="moyu-settings" hidden aria-label="阅读设置">
     <form class="settings-card" id="settings-form">
@@ -160,20 +177,12 @@ def get_settings_html():
             <button type="button" id="settings-jump-btn" onclick="doPercentJump()">跳转</button>
         </div>
         <p class="mini-hint">百分比按全书高度估算，配合底部进度条使用更直观。</p>
-        <details class="hotkeys">
-            <summary>快捷键速查</summary>
-            <ul>
-                <li><kbd>Ctrl+F</kbd> 搜索全书（Enter 下一处，Shift+Enter 上一处，Esc 关闭）</li>
-                <li><kbd>Ctrl+T</kbd> 打开目录，点章节直达（Esc 关闭）</li>
-                <li><kbd>Ctrl+,</kbd> 打开本设置面板</li>
-                <li><kbd>Ctrl+H</kbd> 鼠标感应模式开关</li>
-                <li><kbd>Ctrl+B</kbd> 隐藏 / 恢复右上角按键面板（窗口很小时鼠标躲不开面板，用它在感应模式下让面板彻底让路）</li>
-                <li><kbd>Ctrl+Alt+M</kbd> 召唤 / 隐藏摸鱼窗（<b>全局热键</b>：阅读器没焦点、隐身中也生效——太隐形找不到时按它）</li>
-                <li><kbd>Ctrl+Alt+Q</kbd> 保存进度并退出（<b>全局热键</b>：任何程序里都能按，下班一键保险）</li>
-                <li><kbd>空格</kbd> / <kbd>Enter</kbd>：自动模式=暂停/继续滚动（打开书默认暂停起步，按空格开滚）；手动模式=下一页</li>
-                <li><kbd>任意字母键</kbd> / 方向键 / PageUp·Down：手动模式翻页</li>
-                <li><kbd>Esc</kbd> 关闭面板；无面板打开时退出阅读器</li>
-            </ul>
+        <details class="hotkeys" id="hotkey-editor">
+            <summary>快捷键自定义（点开修改）</summary>
+            <div id="hk-grid"></div>
+            <p class="mini-hint" id="hk-hint">点「改」后按下新组合；Esc 取消。窗口内快捷键任意组合均可；全局热键需含 Ctrl 或 Alt（防误触）。</p>
+            <p class="mini-hint">固定键（不可改）：<kbd>空格</kbd>/<kbd>Enter</kbd> 翻页·暂停 · <kbd>任意字母</kbd>/<kbd>方向键</kbd> 手动翻页 · <kbd>Esc</kbd> 关面板/退出。改完全局热键请记住新组合——隐身时靠它召回。</p>
+            <button type="button" class="hk-reset" onclick="hkResetDefaults()">全部恢复默认</button>
         </details>
         <p class="mini-hint" id="settings-record-info">阅读记录：— 本书</p>
         <p id="settings-error" role="alert"></p>
@@ -204,6 +213,115 @@ def get_settings_html():
 
     function setColor(color) {
         document.getElementById('settings-color').value = color;
+    }
+
+    // --- v3.2.6 自定义快捷键：捕获输入 + 暂存修改（保存时随表单提交） ---
+    const HK_FIELDS = [
+        ['global_show', '召唤/隐藏窗口（全局）'],
+        ['global_quit', '保存并退出（全局）'],
+        ['search', '搜索全书'],
+        ['toc', '打开目录'],
+        ['settings', '打开设置'],
+        ['sense', '鼠标感应开关'],
+        ['panel', '隐藏按键面板'],
+        ['mode', '自动/手动切换']
+    ];
+    const HK_DEFAULTS = {
+        global_show: 'ctrl+alt+m', global_quit: 'ctrl+alt+q', search: 'ctrl+f',
+        toc: 'ctrl+t', settings: 'ctrl+,', sense: 'ctrl+h', panel: 'ctrl+b', mode: 'm'
+    };
+    let hkCurrent = {};      // 打开面板时的已保存值
+    let hkPending = {};      // 本轮修改（保存提交；取消丢弃）
+    let hkArmedField = null; // 正在捕获输入的字段
+    let hkGlobalsSuspended = false;  // 捕获全局键期间后端热键已挂起
+
+    function hkVal(f) {
+        return (f in hkPending) ? hkPending[f]
+             : (hkCurrent[f] || HK_DEFAULTS[f]);
+    }
+
+    function hkRender() {
+        const grid = document.getElementById('hk-grid');
+        grid.innerHTML = '';
+        HK_FIELDS.forEach(pair => {
+            const f = pair[0], label = pair[1];
+            const row = document.createElement('div');
+            row.className = 'hk-row';
+            const name = document.createElement('span');
+            name.textContent = label;
+            const inp = document.createElement('input');
+            inp.id = 'hk-input-' + f;
+            inp.readOnly = true;
+            inp.value = hkVal(f);
+            inp.title = '点右侧「改」后按下新组合';
+            inp.addEventListener('keydown', ev => hkOnKey(ev, f));
+            inp.addEventListener('blur', () => { if (hkArmedField === f) hkDisarm(); });
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = '改';
+            btn.addEventListener('click', () => hkArm(f));
+            row.append(name, inp, btn);
+            grid.append(row);
+        });
+    }
+
+    function hkArm(f) {
+        hkDisarm();
+        hkArmedField = f;
+        const inp = document.getElementById('hk-input-' + f);
+        inp.value = '';
+        inp.placeholder = '按下新组合…';
+        inp.classList.add('armed');
+        // 捕获全局键前挂起后端热键：防"想输入旧退出组合、旧键当场把程序退了"
+        if (f.indexOf('global_') === 0) {
+            pywebview.api.hotkey_capture_begin().then(() => {
+                hkGlobalsSuspended = true;
+            }).catch(() => {});
+        }
+        inp.focus();
+    }
+
+    async function hkDisarm() {
+        const f = hkArmedField;
+        if (!f) return;
+        hkArmedField = null;
+        const inp = document.getElementById('hk-input-' + f);
+        if (inp) {
+            inp.value = hkVal(f);
+            inp.placeholder = '';
+            inp.classList.remove('armed');
+        }
+        if (hkGlobalsSuspended) {
+            hkGlobalsSuspended = false;
+            try { await pywebview.api.hotkey_capture_end(); } catch (e) {}
+        }
+    }
+
+    function hkOnKey(ev, f) {
+        if (hkArmedField !== f) return;   // 未在捕获状态：放行（Esc 等交给主处理）
+        ev.preventDefault();
+        ev.stopPropagation();            // 捕获期间别让阅读器翻页/开面板
+        if (ev.key === 'Escape') { hkDisarm(); return; }
+        const combo = window.moyuComboFromEvent(ev);
+        if (!combo) return;               // 纯修饰键 / 不可用键：继续等
+        const mods = combo.split('+').slice(0, -1);
+        if (f.indexOf('global_') === 0
+                && mods.indexOf('ctrl') < 0 && mods.indexOf('alt') < 0 && mods.indexOf('win') < 0) {
+            document.getElementById('hk-hint').textContent =
+                '全局热键需含 Ctrl 或 Alt（单键/纯 Shift 太易误触）——请重按';
+            return;
+        }
+        hkPending[f] = combo;
+        document.getElementById('hk-hint').textContent =
+            '已记录「' + combo.toUpperCase() + '」，保存后生效。继续点「改」可改其他的。';
+        hkDisarm();
+    }
+
+    function hkResetDefaults() {
+        hkPending = Object.assign({}, HK_DEFAULTS);
+        hkRender();
+        document.getElementById('hk-hint').textContent =
+            '已重置为默认组合，保存后生效（不保存则维持原样）。';
     }
 
     async function openSettings() {
@@ -243,6 +361,10 @@ def get_settings_html():
             document.getElementById('settings-record-info').textContent =
                 '阅读记录：' + (config.progress_count != null ? config.progress_count : '—') + ' 本书' +
                 (config.progress_count === 0 ? '（还没看过书）' : '');
+            // v3.2.6：快捷键编辑器——回填当前值，清空本轮暂存
+            hkCurrent = Object.assign({}, config.hotkeys || {});
+            hkPending = {};
+            hkRender();
             document.getElementById('settings-error').textContent = '';
             document.body.classList.add('settings-open');
             document.getElementById('moyu-settings').hidden = false;
@@ -257,6 +379,7 @@ def get_settings_html():
     }
 
     async function finishSettings() {
+        await hkDisarm();   // v3.2.6：还在捕获输入时关面板 → 恢复后端全局热键
         await pywebview.api.close_settings();
         document.getElementById('moyu-settings').hidden = true;
         document.body.classList.remove('settings-open');
@@ -332,12 +455,20 @@ def get_settings_html():
                         : sel;
                 })(),
                 Number(document.getElementById('settings-page-step').value),
-                Number(document.getElementById('settings-auto-close').value)
+                Number(document.getElementById('settings-auto-close').value),
+                (() => {
+                    // v3.2.6：快捷键暂存（含未改动字段，后端做合并与校验）
+                    const hk = {};
+                    HK_FIELDS.forEach(pair => { hk[pair[0]] = hkVal(pair[0]); });
+                    return hk;
+                })()
             );
             if (!result.success) {
                 document.getElementById('settings-error').textContent = result.message;
                 return;
             }
+            hkCurrent = Object.assign({}, result.config.hotkeys || {});
+            hkPending = {};
             changeSpeed(result.config.speed);
             setProgressBarVisible(!!result.config.progress_bar);
             await finishSettings();
@@ -355,6 +486,8 @@ def get_settings_html():
         applyBgColor(config.bg_color || 'transparent');
         applyPageStep(config.page_step || 1);
         setProgressBarVisible(!!config.progress_bar);
+        // v3.2.6：启动即套用自定义快捷键（主脚本的 moyuKeys）
+        if (typeof applyKeys === 'function') applyKeys(config.hotkeys || {});
     });
 </script>
     """
