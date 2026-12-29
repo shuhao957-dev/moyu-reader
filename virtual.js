@@ -253,7 +253,7 @@ virtualCSS.textContent=`
 document.head.appendChild(virtualCSS);
 const oldApplyFontStyle=applyFontStyle;
 applyFontStyle=function(...args){oldApplyFontStyle(...args);if(content)virtualBook.render();};
-window.addEventListener('resize',()=>{if(content)virtualBook.render();});
+window.addEventListener('resize',()=>{if(content&&!window.moyuResizing)virtualBook.render();});
 window.addEventListener('pywebviewready',async()=>{if(await pywebview.api.has_startup_file())await openFile();});
 // Diagnostic API is read-only except test loading; only exposed in a test browser, not a remote port.
 window.moyuDiagnostics=()=>({characters:content.length,renderedCharacters:document.getElementById('text-content').textContent.length,blocks:virtualBook.blocks.length,visibleBlocks:document.getElementById('text-content').children.length,offset:virtualBook.anchor,position:currentPosition,totalHeight:contentHeight()});

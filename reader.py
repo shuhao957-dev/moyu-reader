@@ -29,6 +29,11 @@ class BookReader:
         self._drag_anchor = None   # (win_left, win_top, anchor_screen_x, anchor_screen_y, dpi_scale)
         self._drag_hwnd = None
         self._drag_lock = threading.Lock()
+        # 自研拉边缘调整大小状态（v3.2.7，与拖动同骨架）
+        self._resize_anchor = None  # (edge, win_left, win_top, win_w, win_h, anchor_x, anchor_y, dpi_scale)
+        self._resize_hwnd = None
+        self._resize_lock = threading.Lock()
+        self._resize_suspended_sense = False   # resize 期间由我们 suspend 了感应 → end 时恢复
         self.progress = {}
         self.chapters = []   # [{title, offset}]：目录面板数据（load 时扫描）
         self.sense = MouseSenseController(self)
@@ -479,6 +484,105 @@ class BookReader:
     def drag_end(self):
         """pointerup / pointercancel：结束拖动"""
         self._drag_anchor = None
+        return True
+
+    # ---------- 自研拉边缘调整大小（v3.2.7）：与拖动同骨架 ----------
+    # JS 侧边缘热区检测 + pointer 捕获，Python 侧锚点式 SetWindowPos 改矩形。
+    # 原生 resizable 手柄不用：WebView2 铺满客户区会吞掉系统边缘命中测试，
+    # 且无边框+DWM 负边距透明配方下系统边框会露馅。
+
+    RESIZE_MIN_W, RESIZE_MIN_H = 150, 20   # 与建窗 min_size / 设置面板下限一致
+    RESIZE_MAX_W, RESIZE_MAX_H = 1200, 600  # 与设置面板上限一致
+
+    def resize_begin(self, edge, screen_x, screen_y):
+        """pointerdown 在边缘带：记录窗口矩形与指针屏幕坐标作为调大小锚点。
+        edge: n/s/e/w/nw/ne/sw/se（由 JS 热区判定）。"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            win = self._window
+            if win is None or edge not in ('n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'):
+                return False
+            hwnd = win.native.Handle.ToInt64()
+            rect = wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            self._resize_hwnd = hwnd
+            self._resize_anchor = (edge, rect.left, rect.top,
+                                   rect.right - rect.left, rect.bottom - rect.top,
+                                   float(screen_x), float(screen_y),
+                                   self._drag_scale(hwnd))
+            # 拖动中指针贴着窗口边缘走，MouseSenseController 可能误判"鼠标离开"
+            # 而中途隐身（拖一半窗口消失会非常惊悚）→ 先 suspend（强制可见+暂停隐身），
+            # end 时恢复。目录撑窗同款套路。
+            self._resize_suspended_sense = False
+            if self.sense.enabled and not self.sense._suspended:
+                self.sense.suspend()
+                self._resize_suspended_sense = True
+            return True
+        except Exception:
+            return False
+
+    def resize_move(self, screen_x, screen_y):
+        """pointermove：按锚点与边缘方向计算新矩形并应用。
+        每次调用经 js_api 各起一个线程，故用非阻塞锁丢帧——锚点式计算丢帧无损。
+        左/上边钳制到最小尺寸时，窗口原点跟随，视觉上"推不动"而不是缩反方向。"""
+        a = self._resize_anchor
+        if a is None or self._resize_hwnd is None:
+            return False
+        if not self._resize_lock.acquire(False):
+            return False  # 上一帧还在改，跳过本帧
+        try:
+            import ctypes
+            edge, x0, y0, w0, h0, ax, ay, scale = a
+            dx = (float(screen_x) - ax) * scale
+            dy = (float(screen_y) - ay) * scale
+            width, height = w0, h0
+            if 'e' in edge: width = w0 + dx
+            if 'w' in edge: width = w0 - dx
+            if 's' in edge: height = h0 + dy
+            if 'n' in edge: height = h0 - dy
+            width = max(self.RESIZE_MIN_W, min(self.RESIZE_MAX_W, int(width)))
+            height = max(self.RESIZE_MIN_H, min(self.RESIZE_MAX_H, int(height)))
+            left, top = x0, y0
+            if 'w' in edge: left = x0 + (w0 - width)   # 左边钳制时原点右移
+            if 'n' in edge: top = y0 + (h0 - height)   # 上边钳制时原点下移
+            SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+            ctypes.windll.user32.SetWindowPos(
+                self._resize_hwnd, None, int(left), int(top), width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE)
+            return True
+        except Exception:
+            return False
+        finally:
+            self._resize_lock.release()
+
+    def resize_end(self):
+        """pointerup / pointercancel：结束调大小，最终矩形原子写入 config
+        （宽高+位置一并持久化，下次启动原样恢复）"""
+        self._resize_anchor = None
+        if self._resize_suspended_sense:
+            try:
+                self.sense.resume()
+            except Exception:
+                pass
+            self._resize_suspended_sense = False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            hwnd = self._resize_hwnd
+            if hwnd is None:
+                return True
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w, h = rect.right - rect.left, rect.bottom - rect.top
+                if w >= self.RESIZE_MIN_W and h >= self.RESIZE_MIN_H:
+                    self.config['window'] = {**self.config['window'],
+                                             'width': w, 'height': h,
+                                             'x': rect.left, 'y': rect.top}
+                    self._atomic_write_json(self.config_file, self.config)
+        except Exception:
+            pass
         return True
 
     def apply_settings(self, width, height, speed, mouse_sense=None,
@@ -2724,6 +2828,43 @@ def get_html():
         // 取代 pywebview 的 easy_drag：其只监听 mousedown/mousemove 且无捕获，
         // 触摸屏机器合成鼠标事件不连续、快速拖动光标跑出小窗口会断流，都会"拖不动"。
         let moyuDragId = null;
+        // --- v3.2.7 拉边缘调整大小：与拖动同骨架（热区检测 + pointer 捕获 + Python 锚点式） ---
+        let moyuResizeEdge = null;      // 正在拉的边：n/s/e/w/nw/ne/sw/se
+        const MOYU_RESIZE_BAND = 7;      // 边缘热区宽（px）
+        const MOYU_RESIZE_EXEMPT = 'button, input, select, textarea, #progress-bar, #search-bar, #toc-panel';
+        const MOYU_EDGE_CURSORS = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize',
+                                    ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize' };
+        function moyuEdgeAt(cx, cy) {
+            const w = window.innerWidth, h = window.innerHeight;
+            const L = cx <= MOYU_RESIZE_BAND, R = cx >= w - MOYU_RESIZE_BAND;
+            const T = cy <= MOYU_RESIZE_BAND, B = cy >= h - MOYU_RESIZE_BAND;
+            if (T && L) return 'nw'; if (T && R) return 'ne';
+            if (B && L) return 'sw'; if (B && R) return 'se';
+            if (L) return 'w'; if (R) return 'e';
+            if (T) return 'n'; if (B) return 's';
+            return null;
+        }
+        function moyuResizeAllowed() {
+            // 设置/目录开着时窗口被撑大到面板尺寸，拉边缘会和"关闭恢复原尺寸"打架，禁用
+            return !settingsOpen && !document.body.classList.contains('toc-open');
+        }
+        function moyuHoverEdge(e) {
+            // 空闲悬停：靠近边缘时光标变形提示"这里能拉"（透明窗口没有可见边框，全靠它）
+            let cursor = '';
+            if (moyuResizeAllowed() && !e.target.closest(MOYU_RESIZE_EXEMPT)) {
+                const edge = moyuEdgeAt(e.clientX, e.clientY);
+                if (edge) cursor = MOYU_EDGE_CURSORS[edge];
+            }
+            document.body.style.cursor = cursor;
+        }
+        function moyuAfterResize() {
+            // 拖动期间 resize 事件全部被跳过（大书每帧重排会卡），松手后一次性重排
+            if (!content) return;
+            if (!isAutoMode) currentPosition = lineFloor(currentPosition);
+            updatePagePosition();
+            if (!isAutoMode) snapTopToRealRow();
+            updateProgressBar();
+        }
         function moyuDragApi(name, ...args) {
             try {
                 if (window.pywebview && pywebview.api && pywebview.api[name]) {
@@ -2736,25 +2877,57 @@ def get_html():
             moyuDragId = null;
             moyuDragApi('drag_end');
         }
+        function moyuResizeStop(e) {
+            if (moyuResizeEdge === null) return;
+            moyuResizeEdge = null;
+            window.moyuResizing = false;
+            document.body.style.cursor = '';
+            moyuDragApi('resize_end');   // Python 端恢复感应 + 存 config
+            moyuAfterResize();            // 一次性重排（行对齐 + 虚拟滚动 render + 进度条）
+        }
         document.addEventListener('pointerdown', (e) => {
-            if (moyuDragId !== null) return;          // 已有指针在拖（多指忽略）
+            if (moyuResizeEdge !== null || moyuDragId !== null) return;   // 已有指针在干活（多指忽略）
             if (e.button !== 0) return;               // 只认主键/触摸
             // 仅真交互控件豁免（点击/滑杆自身要响应）；label、面板背景等照常可拖，
             // 与旧 easy_drag "任何位置可拖"行为保持一致——控件面板被 mouseenter 唤起
             // 覆盖在窗口上时，从其文字/空白处仍可拖动窗口
             // #progress-bar：点击是跳转语义；#search-bar/#toc-panel：交互面板，
-            // 点击/滑动是面板自身的事——均豁免拖窗
-            if (e.target.closest('button, input, select, textarea, #progress-bar, #search-bar, #toc-panel')) return;
+            // 点击/滑动是面板自身的事——均豁免。控件永远最高优先级，边缘带也不抢。
+            if (e.target.closest(MOYU_RESIZE_EXEMPT)) return;
+            // v3.2.7 优先级仲裁：边缘带 > 拖窗移动。悬停光标说能拉的地方，按下就真的拉。
+            if (moyuResizeAllowed()) {
+                const edge = moyuEdgeAt(e.clientX, e.clientY);
+                if (edge) {
+                    moyuResizeEdge = edge;
+                    window.moyuResizing = true;   // 拖动期间闸住所有 resize 重排
+                    try { e.target.setPointerCapture(e.pointerId); } catch (err) {}
+                    moyuDragApi('resize_begin', edge, e.screenX, e.screenY);
+                    return;
+                }
+            }
             moyuDragId = e.pointerId;
             try { e.target.setPointerCapture(e.pointerId); } catch (err) {}
             moyuDragApi('drag_begin', e.screenX, e.screenY);
         });
         document.addEventListener('pointermove', (e) => {
-            if (e.pointerId !== moyuDragId) return;
-            moyuDragApi('drag_move', e.screenX, e.screenY);
+            if (moyuResizeEdge !== null) {
+                moyuDragApi('resize_move', e.screenX, e.screenY);
+                return;
+            }
+            if (moyuDragId !== null) {
+                if (e.pointerId !== moyuDragId) return;
+                moyuDragApi('drag_move', e.screenX, e.screenY);
+                return;
+            }
+            moyuHoverEdge(e);   // 空闲状态：边缘悬停光标提示
         });
+        document.addEventListener('pointerup', moyuResizeStop);
+        document.addEventListener('pointercancel', moyuResizeStop);
         document.addEventListener('pointerup', moyuDragStop);
         document.addEventListener('pointercancel', moyuDragStop);
+        document.documentElement.addEventListener('pointerleave', () => {
+            if (moyuResizeEdge === null) document.body.style.cursor = '';
+        });
 
         // --- 鼠标感应模式：由 Python 端 MouseSenseController 调用 ---
         function moyuSenseHide() {
@@ -2895,6 +3068,8 @@ def get_html():
         containerEl.addEventListener('mouseenter', touchActivity);
 
         window.addEventListener('resize', () => {
+            // v3.2.7：拉边缘进行中 → 跳过（拖动中每帧重排大书会卡），resize_end 一次性做
+            if (window.moyuResizing) return;
             // 窗口尺寸或字号变化会改变行高，当前页首可能落在行中间：重新对齐（floor 回退，不跳行）
             if (!isAutoMode && content && !settingsOpen) {
                 currentPosition = lineFloor(currentPosition);
