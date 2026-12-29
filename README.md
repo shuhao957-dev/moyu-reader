@@ -4,6 +4,9 @@
 
 ## 最近更新
 
+- **macOS Apple 芯片原生版（社区贡献）**
+  - **JenniferH-H** 通过 [PR #4](https://github.com/shuhao957-dev/moyu-reader/pull/4) 贡献了基于 v3.2.7 的原生 Swift + AppKit/WebKit 移植（[macos/ 目录](https://github.com/shuhao957-dev/moyu-reader/tree/main/macos)）：阅读界面与虚拟滚动沿用本项目 HTML/CSS/JS，窗口与文件读取等由 Swift 实现
+  - 快捷键贴合 Mac 习惯（⌘F 搜索、⌘T 目录、⌘, 设置、⌘H 感应、⌘B 面板；全局 ⌘⌥M 召唤、⌘⌥Q 退出，设置面板支持自定义）；随附一键构建脚本与预编译包，使用说明见 [macos/README.md](https://github.com/shuhao957-dev/moyu-reader/blob/main/macos/README.md)
 - **v3.2.7（当前版本）**
   - **拉边缘调整窗口大小**：鼠标靠近窗口边缘时光标变成 ↔↕↘ 形状，按住拖动即可自由调整大小——四边四角 8 方向全支持，和任意窗口一样自然
   - **大文件丝滑**：拖动过程中不做文字重排（虚拟滚动的重排推迟到松手瞬间一次完成），6MB+ 大书拖起来同样流畅
@@ -53,7 +56,8 @@
 |---|---|---|
 | Windows 10 / 11 | **[v3.2.7](https://github.com/shuhao957-dev/moyu-reader/releases/tag/v3.2.7)（正式版）** | 功能最全、维护最活跃 |
 | Windows 7（尤其长期不更新 / 内网机） | [v2.1.6-win7](https://github.com/shuhao957-dev/moyu-reader/releases/tag/v2.1.6-win7)（兼容版） | 独立维护的老技术栈，安装指引和已知限制见 [win7 分支说明](https://github.com/shuhao957-dev/moyu-reader/tree/win7) |
-| macOS | 实验版 | [v2.1.6-mac](https://github.com/shuhao957-dev/moyu-reader/releases/tag/v2.1.6-mac)（Apple Silicon 构建包，未经充分实测）；Intel Mac 需自行构建，见 [mac 分支](https://github.com/shuhao957-dev/moyu-reader/tree/mac) |
+| macOS（Apple 芯片） | **v3.2.7 原生版** | 社区贡献的原生 Swift + WebKit 移植（JenniferH-H，[macos/ 目录](https://github.com/shuhao957-dev/moyu-reader/tree/main/macos)），含预编译包与一键构建脚本，macOS 12 及以上 |
+| macOS（Intel 芯片） | 社区移植版 | 原生 Swift 应用，需自行构建，见 [mac-intel 分支](https://github.com/shuhao957-dev/moyu-reader/tree/mac-intel)（肉丸泡沫贡献）；旧的 [v2.1.6-mac 实验构建包](https://github.com/shuhao957-dev/moyu-reader/releases/tag/v2.1.6-mac)已被原生版取代 |
 
 **当前推荐版本：[v3.2.7](https://github.com/shuhao957-dev/moyu-reader/releases/tag/v3.2.7)**
 （在 v3.2.6 基础上：拉边缘自由调整窗口大小；快捷键自定义见 v3.2.6 发布说明）
@@ -140,6 +144,7 @@ pyinstaller MoyuReader_v3.2.spec
 - **Socsal**：感谢其 Pull Request [#1《修复透明背景并将设置合并为单程序》](https://github.com/shuhao957-dev/moyu-reader/pull/1)，解决了早期「设置需要分窗口进行」的问题。
 - **星星不在家（热心网友）**：感谢提供虚拟滚动渲染优化方案（私聊发送文件与工作区，未走 PR）。v3.1 引入的真·虚拟滚动渲染（windowing）核心思路来源于此，让 6MB+ 的 EPUB 也能流畅打开、翻页零抖动。
 - **肉丸泡沫（热心网友）**：感谢提供 macOS Intel 版移植——原生 Swift 应用与 x86_64 构建脚本（私聊发送源码，未走 PR），见 [mac-intel 分支](https://github.com/shuhao957-dev/moyu-reader/tree/mac-intel)。
+- **JenniferH-H**：感谢通过 Pull Request [#4](https://github.com/shuhao957-dev/moyu-reader/pull/4) 贡献 macOS Apple 芯片原生版——基于 v3.2.7 的 Swift + AppKit/WebKit 移植，含 ⌘ 快捷键与自定义快捷键，见 [macos/ 目录](https://github.com/shuhao957-dev/moyu-reader/tree/main/macos)。
 - 本软件由 **Claude、GLM、Hy** 共同编写。
 
 ## 贡献
