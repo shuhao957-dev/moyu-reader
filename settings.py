@@ -175,6 +175,7 @@ def get_settings_html():
                 <li><kbd>Esc</kbd> 关闭面板；无面板打开时退出阅读器</li>
             </ul>
         </details>
+        <p class="mini-hint" id="settings-record-info">阅读记录：— 本书</p>
         <p id="settings-error" role="alert"></p>
         <div class="actions">
             <button type="button" id="settings-cancel" onclick="closeSettings()">取消</button>
@@ -239,6 +240,9 @@ def get_settings_html():
                     document.getElementById('settings-bg-custom').value = bg;
                 }
             }
+            document.getElementById('settings-record-info').textContent =
+                '阅读记录：' + (config.progress_count != null ? config.progress_count : '—') + ' 本书' +
+                (config.progress_count === 0 ? '（还没看过书）' : '');
             document.getElementById('settings-error').textContent = '';
             document.body.classList.add('settings-open');
             document.getElementById('moyu-settings').hidden = false;

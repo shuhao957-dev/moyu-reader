@@ -63,11 +63,98 @@ class BookReader:
                     self.config = json.load(f)
             else:
                 self.config = self.DEFAULT_CONFIG
-        except:
+        except Exception:
+            # v3.2.5：配置损坏（写一半被杀/磁盘满）→ 隔离保留现场，不再静默重置
+            self._quarantine_corrupt(self.config_file)
             self.config = self.DEFAULT_CONFIG
         # 老配置文件补齐新增字段的默认值
         for key, value in self.DEFAULT_CONFIG.items():
             self.config.setdefault(key, value)
+
+    def _atomic_write_json(self, path, data):
+        """v3.2.5 原子写：先写临时文件，再 os.replace 一步替换。
+        写一半被打断（磁盘满/进程被杀）时原文件毫发无损，杜绝半截文件。"""
+        tmp = Path(str(path) + '.tmp')
+        try:
+            tmp.write_text(json.dumps(data, indent=4, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+    def _quarantine_corrupt(self, path):
+        """v3.2.5 损坏隔离：把读不出来的文件改名 .corrupt_日期 保留现场，
+        不再静默清零——出事后可抢救、可取证。"""
+        try:
+            stamp = time.strftime('%Y%m%d_%H%M%S')
+            os.replace(path, Path(str(path) + '.corrupt_' + stamp))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _valid_progress_value(v):
+        """v3.2.5 结构校验：合法进度值两种——
+        ① 新格式 {version:2, offset:非负数字}（v3.1 起）
+        ② 旧格式纯数字位置（v3.0 之前，前端 Number(position)>0 分支仍认）
+        用于捞回磁盘条目、抢救结果和 load 过滤，防怪值混入账本，
+        同时不误杀老用户的历史条目。"""
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            return True
+        return (isinstance(v, dict) and v.get('version') == 2
+                and isinstance(v.get('offset'), (int, float))
+                and not isinstance(v.get('offset'), bool)
+                and v.get('offset') >= 0)
+
+    def _salvage_json(self, path):
+        """v3.2.5 损坏自动抢救：半截 json（写一半被杀）的前半部分通常完好。
+        从最后一个 '}' 往前逐个候选点截断+补顶层闭合，找最长合法前缀。
+        返回抢救出的有效进度 dict（结构校验过滤），救不回返回 {}。"""
+        try:
+            raw = path.read_text(encoding='utf-8', errors='replace')
+        except Exception:
+            return {}
+        if not raw.lstrip().startswith('{'):
+            return {}
+        closes = [i for i, ch in enumerate(raw) if ch == '}']
+        for i in reversed(closes):
+            try:
+                data = json.loads(raw[:i + 1] + '}')
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items()
+                        if self._valid_progress_value(v)}
+        return {}
+
+    def _write_progress_guarded(self):
+        """v3.2.5 守卫写盘：账本只增不减的两道保险，替代"拒写"。
+
+        写盘前对比磁盘：内存比磁盘少的条目（迁移搬家/异常清零的受害者）
+        先从磁盘捞回来，合并成完整账本再原子写。这样保证两个不变量：
+          ① 旧账不蒸发——磁盘上已有的合法条目永远活着；
+          ② 当次新进度必落盘——守卫从不拒绝写入，读者关软件记录不悬空。
+        若合并环节自身异常（bug 兜底）：降级为直接原子写内存——
+        保新记录优先，数据流永不堵塞。"""
+        try:
+            if self.progress_file.exists():
+                try:
+                    disk = json.loads(self.progress_file.read_text(encoding='utf-8'))
+                    if isinstance(disk, dict):
+                        for k, v in disk.items():
+                            if k not in self.progress and self._valid_progress_value(v):
+                                self.progress[k] = v   # 捞回丢失条目
+                except Exception:
+                    pass  # 磁盘读不了（损坏/被占用）→ 直接写内存，损坏由 load 侧隔离
+            self._atomic_write_json(self.progress_file, self.progress)
+        except Exception:
+            try:
+                # 合并环节自身出错：降级直写，当次记录优先
+                self._atomic_write_json(self.progress_file, self.progress)
+            except Exception:
+                pass
 
     def load_progress(self):
         """加载阅读进度"""
@@ -75,17 +162,22 @@ class BookReader:
             try:
                 with open(self.progress_file, 'r', encoding='utf-8') as f:
                     self.progress = json.load(f)
-            except:
-                self.progress = {}
+                if isinstance(self.progress, dict):
+                    # 结构校验：脏条目（非 {version:2, offset:数字}）当场剔除
+                    self.progress = {k: v for k, v in self.progress.items()
+                                     if self._valid_progress_value(v)}
+                else:
+                    self.progress = {}
+            except Exception:
+                # v3.2.5：文件损坏（写一半被杀/磁盘满）→ 先自动抢救（半截 json
+                # 前半通常完好，能救几本救几本），再隔离保留现场，不再静默丢数据
+                self.progress = self._salvage_json(self.progress_file)
+                self._quarantine_corrupt(self.progress_file)
 
     def save_progress(self, file_path, position):
-        """保存阅读进度"""
+        """保存阅读进度（v3.2.5 守卫写盘：原子写 + 账本只增不减）"""
         self.progress[file_path] = position
-        try:
-            with open(self.progress_file, 'w', encoding='utf-8') as f:
-                json.dump(self.progress, f, indent=4, ensure_ascii=False)
-        except:
-            pass
+        self._write_progress_guarded()
 
     def get_progress(self, file_path):
         """获取阅读进度。先查全路径，再回退短文件名（兼容旧数据）"""
@@ -103,12 +195,9 @@ class BookReader:
         return pos
 
     def _save_progress_sync(self):
-        """Internal: flush progress dict to disk immediately"""
-        try:
-            with open(self.progress_file, 'w', encoding='utf-8') as f:
-                json.dump(self.progress, f, indent=4, ensure_ascii=False)
-        except:
-            pass
+        """Internal: flush progress dict to disk immediately
+        (v3.2.5 守卫写盘：原子写 + 账本只增不减)"""
+        self._write_progress_guarded()
 
     def get_config(self):
         return self.config
@@ -295,7 +384,8 @@ class BookReader:
             win.move(x, y)
         except Exception:
             pass  # 拖不动也不影响：Esc/点空白仍可退出设置
-        return self.config
+        # v3.2.5：附带账本条目数，设置面板显示"阅读记录：N 本"供读者随时自检
+        return {**self.config, 'progress_count': len(self.progress)}
 
     def close_settings(self):
         self.sense.resume()
@@ -455,7 +545,7 @@ class BookReader:
         # 翻页模式没有设置面板表单入口，必须显式保留，否则保存一次设置就丢
         config['auto_mode'] = bool(self.config.get('auto_mode', True))
         try:
-            self.config_file.write_text(json.dumps(config, indent=4, ensure_ascii=False), encoding='utf-8')
+            self._atomic_write_json(self.config_file, config)
         except OSError as error:
             return {'success': False, 'message': f'保存失败：{error}'}
         self.config = config
@@ -482,7 +572,7 @@ class BookReader:
         """持久化翻页模式（自动/手动）——toggleMode 切换时调用，下次打开书恢复"""
         try:
             self.config['auto_mode'] = bool(enabled)
-            self.config_file.write_text(json.dumps(self.config, indent=4, ensure_ascii=False), encoding='utf-8')
+            self._atomic_write_json(self.config_file, self.config)
         except OSError:
             pass   # 落盘失败不阻断切换，下次打开退回默认
         return {'success': True}
@@ -496,12 +586,9 @@ class BookReader:
 
     def flush_progress(self):
         """把内存中的进度缓存直接落盘。纯 Python 无 JS 交互——GUI 线程上下文
-        （closing 事件等）安全；翻页 RPC 平时已实时写盘，此法是退出兜底。"""
-        try:
-            with open(self.progress_file, 'w', encoding='utf-8') as f:
-                json.dump(self.progress, f, indent=4, ensure_ascii=False)
-        except Exception:
-            pass
+        （closing 事件等）安全；翻页 RPC 平时已实时写盘，此法是退出兜底。
+        v3.2.5 守卫写盘：原子写 + 账本只增不减，写一半被打断原文件不伤。"""
+        self._write_progress_guarded()
 
     def sync_save_progress(self):
         """退出路径专用：限时从前端取「当前书路径+位置快照」并立即写盘。
